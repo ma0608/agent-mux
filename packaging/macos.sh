@@ -12,7 +12,7 @@ bin="$app/Contents/MacOS/agent-mux"
 icons="$work/AgentMux.iconset"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$icons" dist
 lipo -create target/{aarch64,x86_64}-apple-darwin/release/agent-mux -output "$bin"
-lipo -verify_arch arm64 x86_64 "$bin"
+lipo "$bin" -verify_arch arm64 x86_64
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" assets/icon-master.png --out "$icons/icon_${size}x${size}.png" >/dev/null
   sips -z "$((size*2))" "$((size*2))" assets/icon-master.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null

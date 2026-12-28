@@ -28,7 +28,7 @@ jobs:
           if-no-files-found: error
 
   macos:
-    runs-on: ${{ inputs.mac_runner || 'macos-26' }}
+    runs-on: ${{ inputs.mac_runner || 'macos-26-intel' }}
     steps:
       - uses: actions/checkout@v6
       - run: |
