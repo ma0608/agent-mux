@@ -1,0 +1,14 @@
+/target/
+/dist/
+.env
+.env.*
+workspace.toml
+workspaces.toml
+*.log
+*.pdb
+*.WebView2/
+/.idea/
+/.vscode/
+/.omp/
+/.claude/
+/.codex/

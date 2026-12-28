@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent Mux</title>
+  <link rel="icon" type="image/png" href="/icon.png" />
+  <link rel="stylesheet" href="/vendor/xterm.css" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <!-- 8-direction invisible edge/corner resize handles for frameless window -->
+  <div id="win-resize-layer">
+    <div class="win-rz win-rz-n" data-rz="n"></div>
+    <div class="win-rz win-rz-s" data-rz="s"></div>
+    <div class="win-rz win-rz-e" data-rz="e"></div>
+    <div class="win-rz win-rz-w" data-rz="w"></div>
+    <div class="win-rz win-rz-ne" data-rz="ne"></div>
+    <div class="win-rz win-rz-nw" data-rz="nw"></div>
+    <div class="win-rz win-rz-se" data-rz="se"></div>
+    <div class="win-rz win-rz-sw" data-rz="sw"></div>
+  </div>
+
+  <div id="window-root">
+    <!-- Custom Frameless Desktop Titlebar -->
+    <header id="custom-titlebar" class="titlebar">
+      <div class="titlebar-left" id="titlebar-drag-left">
+        <div class="brand">
+          <img class="brand-logo" src="/icon.png" width="21" height="21" alt="" aria-hidden="true" />
+          <span class="brand-title">AGENT MUX</span>
+        </div>
+
+        <span id="stat-running" class="stat-pill">
+          <span class="dot dot-idle"></span>
+          <span id="stat-running-text">0 运行中</span>
+        </span>
+
+        <button id="btn-jump-urgent" class="urgent-pill hidden" type="button">
+          <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+            <path d="M12 9v4m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z"></path>
+          </svg>
+          <span id="stat-urgent-text">1 待审批</span>
+        </button>
+      </div>
+
+      <!-- Center OS Drag Region -->
+      <div id="titlebar-drag" class="titlebar-center">
+        <span id="titlebar-context" class="titlebar-context"></span>
+      </div>
+
+      <!-- Right Global Controls & Frameless Window Caption Buttons -->
+      <div class="titlebar-right">
+        <button id="btn-theme-toggle" class="lang-switch" type="button" aria-label="切换主题" aria-pressed="false">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <g class="sun">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>
+            </g>
+            <path class="moon" d="M20.8 14a9 9 0 0 1-10.8-10.8A9 9 0 1 0 20.8 14Z"/>
+          </svg>
+        </button>
+
+        <button id="btn-font-settings" class="lang-switch" type="button" aria-label="Terminal Font Settings">
+          <span class="mono">Aa</span>
+          <span id="font-badge-label" class="font-badge-text">NF</span>
+        </button>
+
+        <button id="btn-lang-toggle" class="lang-switch" type="button" aria-label="Switch Language">
+          <span id="lang-zh" class="lang-opt active">中</span>
+          <span class="lang-sep">/</span>
+          <span id="lang-en" class="lang-opt">EN</span>
+        </button>
+
+        <button id="btn-toggle-hooks" class="toolbar-chip active" type="button">
+          <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+          </svg>
+          <span data-i18n="hooks_btn">钩子流</span>
+          <span id="hook-count-badge" class="count-badge">0</span>
+        </button>
+
+        <div class="win-controls">
+          <button id="win-min" class="win-btn" type="button" aria-label="Minimize">
+            <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">
+              <line x1="1" y1="6" x2="11" y2="6"></line>
+            </svg>
+          </button>
+          <button id="win-max" class="win-btn" type="button" aria-label="Maximize">
+            <svg id="icon-win-max" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true">
+              <rect x="1.5" y="1.5" width="9" height="9" rx="0.8"></rect>
+            </svg>
+            <svg id="icon-win-restore" class="hidden" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true">
+              <rect x="1.5" y="3.5" width="7" height="7" rx="0.6"></rect>
+              <path d="M3.8 3.5V1.8h6.7v6.7H8.8"></path>
+            </svg>
+          </button>
+          <button id="win-close" class="win-btn win-btn-close" type="button" aria-label="Close">
+            <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+              <line x1="1.5" y1="1.5" x2="10.5" y2="10.5"></line>
+              <line x1="10.5" y1="1.5" x2="1.5" y2="10.5"></line>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <div id="app-shell">
+      <!-- Left Sidebar: Projects & Live Agents Tree -->
+      <aside id="sidebar" aria-label="Projects and Agents">
+        <div class="sidebar-subheader">
+          <span class="section-heading" data-i18n="projects_heading">项目与智能体</span>
+          <button id="btn-add-project" class="add-proj-btn" type="button">
+            <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"></path>
+              <path d="M12 11v6M9 14h6"></path>
+            </svg>
+            <span data-i18n="add_project_btn">选择文件夹</span>
+          </button>
+        </div>
+
+        <div id="project-tree" class="project-tree" role="tree"></div>
+
+        <footer class="sidebar-dock">
+          <div class="dock-caption">
+            <span data-i18n="quick_launch_in">快捷启动于</span>
+            <strong id="dock-project-name">-</strong>
+          </div>
+          <div class="dock-grid">
+            <button class="dock-btn" type="button" data-spawn-builtin="claude">
+              <span class="driver-dot driver-claude"></span>Claude
+            </button>
+            <button class="dock-btn" type="button" data-spawn-builtin="omp">
+              <span class="driver-dot driver-omp"></span>omp
+            </button>
+            <button class="dock-btn" type="button" data-spawn-builtin="codex">
+              <span class="driver-dot driver-codex"></span>Codex
+            </button>
+            <button class="dock-btn" type="button" data-spawn-builtin="shell">
+              <span class="driver-dot driver-shell"></span>Shell
+            </button>
+          </div>
+          <button id="btn-open-custom" class="dock-custom-btn" type="button">
+            <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M12 5v14M5 12h14"></path>
+            </svg>
+            <span data-i18n="custom_cmd_btn">自定义智能体命令 / 预设...</span>
+          </button>
+        </footer>
+      </aside>
+
+      <!-- Draggable Vertical Splitter -->
+      <div id="sidebar-resizer" class="resizer-v" role="separator" aria-orientation="vertical" tabindex="0"></div>
+
+      <!-- Right Workspace: Tab Strip + Embedded xterm.js Stage + Live Hook Drawer -->
+      <main id="workspace">
+        <div class="tab-bar">
+          <div id="tab-list" class="tab-list" role="tablist"></div>
+          <button id="btn-new-tab" class="icon-btn tab-plus-btn" type="button" aria-label="New Agent">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M12 5v14M5 12h14"></path>
+            </svg>
+          </button>
+          <div id="layout-picker" role="group">
+            <button type="button" data-grid="single"><svg viewBox="0 0 20 16" aria-hidden="true"><rect x="1" y="1" width="18" height="14" rx="2"/></svg></button>
+            <button type="button" data-grid="split-h"><svg viewBox="0 0 20 16" aria-hidden="true"><rect x="1" y="1" width="18" height="14" rx="2"/><path d="M10 1v14"/></svg></button>
+            <button type="button" data-grid="split-v"><svg viewBox="0 0 20 16" aria-hidden="true"><rect x="1" y="1" width="18" height="14" rx="2"/><path d="M1 8h18"/></svg></button>
+            <button type="button" data-grid="main-stack"><svg viewBox="0 0 20 16" aria-hidden="true"><rect x="1" y="1" width="18" height="14" rx="2"/><path d="M11 1v14M11 8h8"/></svg></button>
+            <button type="button" data-grid="grid-4"><svg viewBox="0 0 20 16" aria-hidden="true"><rect x="1" y="1" width="18" height="14" rx="2"/><path d="M10 1v14M1 8h18"/></svg></button>
+          </div>
+          <button id="btn-fullscreen" type="button" aria-keyshortcuts="F11">
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <path class="expand" d="M7 3H3v4m10-4h4v4M3 13v4h4m10-4v4h-4"/>
+              <path class="contract" d="M3 7h4V3m6 0v4h4M3 13h4v4m6 0v-4h4"/>
+            </svg>
+          </button>
+        </div>
+
+        <!-- Active Session Sub-bar -->
+        <div id="session-inspector" class="session-inspector hidden">
+          <div class="inspector-left">
+            <span id="insp-state-pill" class="state-chip state-idle">空闲</span>
+            <code id="insp-cmd" class="insp-cmd"></code>
+            <span class="insp-sep">·</span>
+            <span id="insp-cwd" class="insp-cwd"></span>
+          </div>
+          <div class="inspector-right">
+            <span id="insp-hook-mode" class="hook-mode-tag"></span>
+            <button id="btn-rename-active" class="mini-btn" type="button">
+              <span>✎</span>
+              <span data-i18n="rename_btn">命名会话</span>
+            </button>
+            <button id="btn-respawn-active" class="mini-btn" type="button">
+              <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M23 4v6h-6M1 20v-6h6"></path>
+                <path d="M3.51 9a9 9 0 0114.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0020.49 15"></path>
+              </svg>
+              <span data-i18n="respawn_btn">重启会话</span>
+            </button>
+          </div>
+        </div>
+
+        <template id="pane-template">
+          <div class="pane-slot">
+            <div class="pane-header">
+              <span class="pane-index"></span>
+              <select class="pane-select"></select>
+              <span class="state-chip"></span>
+              <button class="pane-main" type="button">
+                <svg viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="M7 3h6l-1 6 3 3v1H5v-1l3-3zM10 13v5"/>
+                </svg>
+              </button>
+              <button class="pane-rename" type="button">✎</button>
+              <button class="pane-zoom" type="button">
+                <svg viewBox="0 0 20 20" aria-hidden="true">
+                  <path class="expand" d="M11 3h6v6m0-6-6 6m-2 8H3v-6m0 6 6-6"/>
+                  <path class="contract" d="M17 9h-6V3m0 6 6-6M3 11h6v6m0-6-6 6"/>
+                </svg>
+              </button>
+            </div>
+            <div class="pane-launch">
+              <span class="pane-project"></span>
+              <div class="pane-choices">
+                <button type="button" data-agent="claude"><span class="driver-dot driver-claude"></span>Claude</button>
+                <button type="button" data-agent="omp"><span class="driver-dot driver-omp"></span>omp</button>
+                <button type="button" data-agent="codex"><span class="driver-dot driver-codex"></span>Codex</button>
+                <button type="button" data-agent="shell"><span class="driver-dot driver-shell"></span>Shell</button>
+                <button type="button" class="pane-custom"></button>
+              </div>
+            </div>
+          </div>
+        </template>
+        <section id="terminal-stage" class="terminal-stage">
+          <div id="empty-state" class="empty-state">
+            <div class="empty-card">
+              <div class="empty-header-row">
+                <img class="hero-app-icon" src="/icon-256.png" width="60" height="60" alt="" aria-hidden="true" />
+                <div class="empty-header">
+                  <div class="empty-badge" data-i18n="empty_badge">原生 CONPTY + XTERM.JS 智能体工作台</div>
+                  <h1 data-i18n="empty_title">选择或启动一个终端智能体</h1>
+                  <p>
+                    <span data-i18n="target_project_label">当前目标项目：</span>
+                    <code id="empty-project-path">-</code>
+                  </p>
+                </div>
+              </div>
+
+              <div class="launch-cards">
+                <button class="launch-card" type="button" data-spawn-builtin="claude">
+                  <div class="lc-top">
+                    <span class="driver-dot driver-claude"></span>
+                    <strong>Claude Code</strong>
+                  </div>
+                  <p data-i18n="desc_claude">通过临时 --settings 无侵入挂载生命周期钩子，零 .claude 仓库污染</p>
+                </button>
+
+                <button class="launch-card" type="button" data-spawn-builtin="omp">
+                  <div class="lc-top">
+                    <span class="driver-dot driver-omp"></span>
+                    <strong>omp</strong>
+                  </div>
+                  <p data-i18n="desc_omp">通过临时 --hook 扩展实时回传工具调用、审批与完成状态</p>
+                </button>
+
+                <button class="launch-card" type="button" data-spawn-builtin="codex">
+                  <div class="lc-top">
+                    <span class="driver-dot driver-codex"></span>
+                    <strong>Codex CLI</strong>
+                  </div>
+                  <p data-i18n="desc_codex">在 /hooks 中确认 Agent Mux 钩子后回传工具与审批状态，notify 回传完成事件</p>
+                </button>
+
+                <button class="launch-card" type="button" data-spawn-builtin="shell">
+                  <div class="lc-top">
+                    <span class="driver-dot driver-shell"></span>
+                    <strong data-i18n="shell_title">原生交互终端</strong>
+                  </div>
+                  <p data-i18n="desc_shell">在项目目录下打开 PowerShell / Bash，预置 AGENT_MUX_HOOK_CMD</p>
+                </button>
+              </div>
+
+              <div id="saved-presets-section" class="presets-section hidden">
+                <div class="presets-title" data-i18n="saved_presets_heading">已保存的自定义智能体预设</div>
+                <div id="empty-presets-list" class="presets-chips"></div>
+              </div>
+
+              <div class="empty-footer">
+                <div class="empty-footer-btns">
+                  <button id="btn-empty-custom" class="primary-outline-btn" type="button">
+                    <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <path d="M12 5v14M5 12h14"></path>
+                    </svg>
+                    <span data-i18n="define_custom_btn">自定义智能体命令...</span>
+                  </button>
+                  <button id="btn-empty-pick-folder" class="ghost-btn" type="button">
+                    <span data-i18n="add_project_folder_btn">添加项目文件夹...</span>
+                  </button>
+                </div>
+                <span id="ipc-endpoint-label" class="ipc-label">Hook IPC: ...</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Collapsible Bottom Live Hook Telemetry Drawer -->
+        <section id="hook-drawer" class="hook-drawer">
+          <header class="drawer-header">
+            <div class="drawer-title">
+              <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+              </svg>
+              <span data-i18n="drawer_heading">实时钩子状态流</span>
+              <code id="drawer-ipc-addr" class="drawer-ipc"></code>
+            </div>
+            <button id="btn-close-drawer" class="icon-btn-sm" type="button" aria-label="Collapse">
+              <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+            </button>
+          </header>
+          <div id="hook-log-list" class="hook-log-list"></div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Modal Backdrop & Custom Agent Dialog -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <section id="modal-history" class="modal-card hidden" aria-labelledby="history-title">
+      <header class="modal-header">
+        <h2 id="history-title" data-i18n="choose_pane">选择激活窗格</h2>
+        <button type="button" class="icon-btn-sm" data-close-modal aria-label="Close">✕</button>
+      </header>
+      <div class="modal-body"></div>
+    </section>
+    <section id="modal-launch" class="modal-card hidden" aria-labelledby="launch-title">
+      <header class="modal-header">
+        <h2 id="launch-title"></h2>
+        <button type="button" class="icon-btn-sm" data-close-modal aria-label="Close">✕</button>
+      </header>
+      <div class="modal-body">
+        <div class="field-hint" id="launch-project"></div>
+        <button type="button" class="dock-btn" data-launch-mode="new">
+          <span data-i18n="launch_new">新建会话</span><code></code>
+        </button>
+        <button type="button" class="dock-btn" data-launch-mode="continue">
+          <span data-i18n="launch_continue">继续最近的会话</span><code></code>
+        </button>
+        <button type="button" class="dock-btn" data-launch-mode="resume">
+          <span data-i18n="launch_resume">选择历史会话</span><code></code>
+        </button>
+      </div>
+    </section>
+
+    <form id="modal-custom-agent" class="modal-card hidden">
+      <header class="modal-header">
+        <h2 data-i18n="modal_custom_title">启动智能体 / 自定义命令</h2>
+        <button type="button" class="icon-btn-sm" data-close-modal aria-label="Close">✕</button>
+      </header>
+      <div class="modal-body">
+        <div class="field-row">
+          <span class="field-caption" data-i18n="modal_target_proj">目标项目：</span>
+          <code id="modal-target-project" class="target-code"></code>
+        </div>
+
+        <div class="field-row" id="modal-builtins">
+          <button type="button" class="dock-btn" data-driver="claude"><span class="driver-dot driver-claude"></span>Claude</button>
+          <button type="button" class="dock-btn" data-driver="omp"><span class="driver-dot driver-omp"></span>omp</button>
+          <button type="button" class="dock-btn" data-driver="codex"><span class="driver-dot driver-codex"></span>Codex</button>
+        </div>
+
+        <div id="modal-presets-wrap" class="modal-presets hidden">
+          <span class="field-label" data-i18n="modal_quick_presets">已保存预设（点击直接启动）</span>
+          <div id="modal-presets-chips" class="presets-chips"></div>
+        </div>
+
+        <div>
+          <label class="field-label" for="input-custom-cmd" data-i18n="modal_cmd_label">启动命令与参数</label>
+          <input id="input-custom-cmd" class="text-input mono" type="text" placeholder="例如 claude --continue  或  aider --model sonnet" autocomplete="off" required />
+        </div>
+
+        <div class="two-col">
+          <div>
+            <label class="field-label" for="input-custom-label" data-i18n="modal_alias_label">标签别名（可选）</label>
+            <input id="input-custom-label" class="text-input" type="text" placeholder="默认取命令名" autocomplete="off" />
+          </div>
+          <div>
+            <label class="field-label" for="select-custom-driver" data-i18n="modal_driver_label">钩子挂载器</label>
+            <select id="select-custom-driver" class="select-input">
+              <option value="auto" data-i18n="drv_auto">自动按命令名识别</option>
+              <option value="claude">Claude Code (--settings)</option>
+              <option value="omp">omp (--hook)</option>
+              <option value="codex">Codex CLI (--config hooks)</option>
+              <option value="shell" data-i18n="drv_generic">通用终端 (ENV + PTY)</option>
+            </select>
+          </div>
+        </div>
+
+        <label class="checkbox-row">
+          <input id="check-save-preset" type="checkbox" checked />
+          <span data-i18n="modal_save_preset">保存到 workspaces.toml 供下次一键启动</span>
+        </label>
+      </div>
+      <footer class="modal-footer">
+        <button type="button" class="ghost-btn" data-close-modal data-i18n="cancel_btn">取消</button>
+        <button type="submit" class="primary-btn" data-i18n="launch_btn">立即启动</button>
+      </footer>
+    </form>
+
+    <form id="modal-font-settings" class="modal-card hidden">
+      <header class="modal-header">
+        <h2 data-i18n="modal_font_title">终端字体设置</h2>
+        <button type="button" class="icon-btn-sm" data-close-modal aria-label="Close">✕</button>
+      </header>
+      <div class="modal-body">
+        <div>
+          <span class="field-label" data-i18n="font_quick_picks">常用 Nerd Font 字体（点击即选）</span>
+          <div class="presets-chips">
+            <button type="button" class="preset-chip preset-launch" data-pick-font="JetBrainsMono NF">JetBrainsMono NF</button>
+            <button type="button" class="preset-chip preset-launch" data-pick-font="CaskaydiaCove NF">CaskaydiaCove NF</button>
+            <button type="button" class="preset-chip preset-launch" data-pick-font="Maple Mono NF CN">Maple Mono NF CN</button>
+            <button type="button" class="preset-chip preset-launch" data-pick-font="Cascadia Code NF">Cascadia Code NF</button>
+            <button type="button" class="preset-chip preset-launch" data-pick-font="Cascadia Mono">Cascadia Mono</button>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div>
+            <label class="field-label" for="input-font-family" data-i18n="font_family_label">首选字体名称</label>
+            <input id="input-font-family" class="text-input mono" type="text" placeholder="JetBrainsMono NF" autocomplete="off" required />
+          </div>
+          <div>
+            <label class="field-label" for="input-font-size" data-i18n="font_size_label">字号 (px)</label>
+            <input id="input-font-size" class="text-input mono" type="number" min="10" max="28" value="14" required />
+          </div>
+        </div>
+        <p class="field-hint" data-i18n="font_fallback_hint">已内置 Pure Nerd Font 图标字体与微软雅黑中文回退，缺失图标自动补齐不乱码。</p>
+      </div>
+      <footer class="modal-footer">
+        <button type="button" class="ghost-btn" data-close-modal data-i18n="cancel_btn">取消</button>
+        <button type="submit" class="primary-btn" data-i18n="save_btn">应用并保存</button>
+      </footer>
+    </form>
+
+    <form id="modal-rename-session" class="modal-card hidden">
+      <header class="modal-header">
+        <h2 data-i18n="modal_rename_title">修改终端对话名称</h2>
+        <button type="button" class="icon-btn-sm" data-close-modal aria-label="Close">✕</button>
+      </header>
+      <div class="modal-body">
+        <div>
+          <label class="field-label" for="input-session-title" data-i18n="rename_input_label">对话名称（留空使用智能体命名或自动标题）</label>
+          <input id="input-session-title" class="text-input" type="text" placeholder="例如：登录鉴权重构 / 修 Bug #42" autocomplete="off" />
+        </div>
+      </div>
+      <footer class="modal-footer">
+        <button type="button" id="btn-reset-auto-title" class="ghost-btn" data-i18n="reset_auto_title_btn">恢复自动标题</button>
+        <button type="button" class="ghost-btn" data-close-modal data-i18n="cancel_btn">取消</button>
+        <button type="submit" class="primary-btn" data-i18n="save_btn">应用并保存</button>
+      </footer>
+    </form>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/vendor/xterm.js"></script>
+  <script src="/vendor/addon-fit.js"></script>
+  <script src="/vendor/addon-unicode11.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
