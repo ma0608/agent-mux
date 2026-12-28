@@ -2,7 +2,16 @@
 
 [简体中文](README.md) · English · [MIT](LICENSE)
 
-Agent Mux is a Windows desktop terminal that groups Claude Code, omp, Codex, and shell sessions by project. Ask an agent to review code in one pane, run tests in another, and use the live hook log to see which session is using a tool, waiting for approval, or finished.
+Agent Mux is a desktop terminal for Windows and macOS that groups Claude Code, omp, Codex, and shell sessions by project. Ask an agent to review code in one pane, run tests in another, and use the live hook log to see which session is using a tool, waiting for approval, or finished.
+
+## Download v0.2.3
+
+- [Windows x64 installer (EXE)](https://github.com/ma0608/agent-mux/releases/download/v0.2.3/Agent-Mux-0.2.3-windows-x64-setup.exe)
+- [macOS 12+ universal installer (DMG, Apple Silicon and Intel)](https://github.com/ma0608/agent-mux/releases/download/v0.2.3/Agent-Mux-0.2.3-macos-universal.dmg)
+
+[Latest release](https://github.com/ma0608/agent-mux/releases/latest) · [v0.2.3 SHA-256 checksums](https://github.com/ma0608/agent-mux/releases/download/v0.2.3/SHA256SUMS.txt)
+
+The macOS app is not notarized by Apple. Open the DMG and drag Agent Mux to Applications.
 
 ![Light theme with an omp API review, Rust tests in PowerShell, and live tool events below both panes](docs/images/workspace-en.png)
 

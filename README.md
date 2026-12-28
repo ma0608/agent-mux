@@ -2,7 +2,16 @@
 
 简体中文 · [English](README.en.md) · [MIT](LICENSE)
 
-Agent Mux 是一个 Windows 桌面终端，按项目管理 Claude Code、omp、Codex 和普通 Shell。你可以在左边让智能体检查代码，右边运行测试，再从底部的钩子日志查看哪个会话在调用工具、等待审批或已经完成。
+Agent Mux 是一个支持 Windows 和 macOS 的桌面终端，按项目管理 Claude Code、omp、Codex 和普通 Shell。你可以在左边让智能体检查代码，右边运行测试，再从底部的钩子日志查看哪个会话在调用工具、等待审批或已经完成。
+
+## 下载 v0.2.3
+
+- [Windows x64 安装包（EXE）](https://github.com/ma0608/agent-mux/releases/download/v0.2.3/Agent-Mux-0.2.3-windows-x64-setup.exe)
+- [macOS 12+ 通用安装包（DMG，Apple Silicon 和 Intel）](https://github.com/ma0608/agent-mux/releases/download/v0.2.3/Agent-Mux-0.2.3-macos-universal.dmg)
+
+[最新版本](https://github.com/ma0608/agent-mux/releases/latest) · [v0.2.3 SHA-256 校验值](https://github.com/ma0608/agent-mux/releases/download/v0.2.3/SHA256SUMS.txt)
+
+macOS 版尚未经过 Apple 公证。打开 DMG 后，将 Agent Mux 拖入“应用程序”文件夹。
 
 ![深色主题下，omp 检查 API 路由，PowerShell 运行 Rust 测试，底部显示实时工具事件](docs/images/workspace-zh.png)
 
