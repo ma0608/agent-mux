@@ -1,5 +1,5 @@
 use crate::config::{
-    grid_mode_slot_count, normalize_grid_mode, SavedSessionEntry, Theme, WorkspaceConfig,
+    grid_mode_slot_count, normalize_grid_mode, SavedSessionEntry, TextDensity, Theme, WorkspaceConfig,
 };
 use crate::drivers::DriverContext;
 use crate::ipc::protocol::{
@@ -94,14 +94,17 @@ pub struct UiSnapshot {
     pub ipc_addr: String,
     pub sidebar_width: u16,
     pub show_hook_drawer: bool,
+    pub hook_drawer_height: Option<u16>,
     pub language: String,
     pub theme: Theme,
     pub font_family: String,
     pub font_size: u16,
+    pub text_density: TextDensity,
     pub is_maximized: bool,
     pub is_fullscreen: bool,
     pub native_window: bool,
     pub grid_mode: String,
+    pane_sizes: std::collections::BTreeMap<String, [u16; 3]>,
     pub pane_slots: Vec<Option<u32>>,
     pub main_slot: Option<usize>,
     pub active_session_num: Option<u32>,
@@ -171,6 +174,8 @@ pub struct UiHookLog {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientCommand {
+    RequestMetrics,
+    RequestModelHistory,
     ActivateHistory { id: u32, target_slot: Option<usize>, cols: u16, rows: u16 },
     ForgetHistory { id: u32 },
     SpawnBuiltin {
@@ -227,6 +232,10 @@ pub enum ClientCommand {
         project_index: usize,
         collapsed: bool,
     },
+    OpenLink {
+        session_num: Option<u32>,
+        target: String,
+    },
     ResizePty {
         session_num: u32,
         cols: u16,
@@ -259,6 +268,7 @@ pub enum ClientCommand {
     SetFont {
         font_family: String,
         font_size: u16,
+        text_density: TextDensity,
     },
     SetGridMode {
         mode: String,
@@ -270,6 +280,8 @@ pub enum ClientCommand {
         slot: usize,
         session_num: Option<u32>,
     },
+    ResizePanes { layout: String, sizes: [u16; 3] },
+    ResizeHookDrawer { height: Option<u16> },
     UpdateLayout {
         sidebar_width: u16,
         show_hook_drawer: bool,
@@ -313,6 +325,52 @@ fn activation_profile(saved: &SavedSessionEntry) -> AgentLaunchProfile {
     let id = saved.resume_id.as_deref();
     match profile.driver {
         AgentKind::Shell => return profile,
+        AgentKind::Agy => {
+            if let Some(id) = id {
+                if args.iter().any(|s| matches!(s.as_str(), "-p" | "--print" | "--prompt" | "-i" | "--prompt-interactive" | "--")) {
+                    return profile;
+                }
+                // /resume can switch away from the ID originally passed at launch.
+                let mut skip_id = false;
+                args.retain(|arg| {
+                    if std::mem::take(&mut skip_id) { return false; }
+                    skip_id = matches!(arg.as_str(), "--conversation" | "--resume" | "-r");
+                    !skip_id && !matches!(arg.as_str(), "--continue" | "-c")
+                        && !arg.starts_with("--conversation=") && !arg.starts_with("--resume=")
+                        && !arg.starts_with("-r=")
+                });
+                args.extend(["--conversation".into(), id.into()]);
+            } else if args.is_empty() {
+                args.push("-c".into());
+            }
+            return profile;
+        }
+        AgentKind::Omp | AgentKind::Claude if id.is_some() => {
+            if args.iter().any(|a| matches!(a.as_str(), "-p" | "--print" | "--session-id") || a.starts_with("--session-id=")) {
+                return profile;
+            }
+            // A saved picker/continue flag can precede model or other options.
+            // Bind the target to the flag so optional-value parsers cannot open a picker.
+            let mut i = 0;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--" => break,
+                    "-c" | "--continue" => { args.remove(i); }
+                    "-r" | "--resume" | "--session" => {
+                        args.remove(i);
+                        if args.get(i).is_some_and(|arg| !arg.starts_with('-')) {
+                            args.remove(i);
+                        }
+                    }
+                    arg if arg.starts_with("--resume=") || arg.starts_with("--session=") => {
+                        args.remove(i);
+                    }
+                    _ => i += 1,
+                }
+            }
+            args.insert(i, format!("--resume={}", id.unwrap()));
+            return profile;
+        }
         AgentKind::Codex => {
             if args.last().is_some_and(|s| s == "--last") && args.iter().any(|s| s == "resume") {
                 args.pop();
@@ -337,6 +395,32 @@ fn activation_profile(saved: &SavedSessionEntry) -> AgentLaunchProfile {
     }
     args.extend(saved.resume_id.iter().cloned());
     profile
+}
+
+#[cfg(test)]
+#[test]
+fn history_targets_saved_conversation_even_with_launcher_options() {
+    let id = "019abcde-1234-7000-8000-123456789012";
+    let mut agy = SavedSessionEntry {
+        profile: AgentLaunchProfile::builtin(AgentKind::Agy), project_path: PathBuf::new(),
+        resume_id: None, auto_title: None, agent_title: None, custom_title: None,
+    };
+    assert_eq!(activation_profile(&agy).args, ["-c"]);
+    agy.resume_id = Some(id.into());
+    assert_eq!(activation_profile(&agy).args, ["--conversation", id]);
+    agy.profile.args = vec!["--conversation".into(), "old".into(), "--mode".into(), "plan".into()];
+    assert_eq!(activation_profile(&agy).args, ["--mode", "plan", "--conversation", id]);
+    for driver in [AgentKind::Omp, AgentKind::Claude] {
+        for flag in ["-r", "-c", "--resume=old"] {
+            let mut profile = AgentLaunchProfile::builtin(driver);
+            profile.args = vec![flag.into(), "--model".into(), "test".into()];
+            let saved = SavedSessionEntry {
+                profile, project_path: PathBuf::new(), resume_id: Some(id.into()),
+                auto_title: None, agent_title: None, custom_title: None,
+            };
+            assert_eq!(activation_profile(&saved).args, ["--model", "test", &format!("--resume={id}")]);
+        }
+    }
 }
 
 fn saved_entry(s: &PtySession) -> SavedSessionEntry {
@@ -370,6 +454,8 @@ struct HubInner {
 #[derive(Clone)]
 pub struct MuxHub {
     inner: Arc<Mutex<HubInner>>,
+    metrics: mpsc::SyncSender<Vec<crate::metrics::Target>>,
+    model_history: mpsc::SyncSender<()>,
     broadcaster: WsBroadcaster,
     _ipc_server: Arc<IpcServer>,
 }
@@ -442,6 +528,8 @@ impl MuxHub {
 
         let hub = Self {
             inner,
+            metrics: crate::metrics::worker(broadcaster.clone())?,
+            model_history: crate::usage::history::worker(broadcaster.clone())?,
             broadcaster,
             _ipc_server: ipc_server,
         };
@@ -457,6 +545,12 @@ impl MuxHub {
 
     pub fn broadcaster(&self) -> &WsBroadcaster {
         &self.broadcaster
+    }
+
+    pub(crate) fn selected_project_dir(&self) -> Option<PathBuf> {
+        let guard = self.inner.lock().ok()?;
+        let project = guard.workspace.projects.get(guard.selected_project_index)?;
+        Some(project.path.clone())
     }
 
     pub fn set_window_bounds_state(&self, maximized: bool, fullscreen: bool) {
@@ -555,6 +649,17 @@ impl MuxHub {
         let mut broadcast_snap = true;
 
         match cmd {
+            ClientCommand::RequestModelHistory => {
+                let _ = self.model_history.try_send(());
+                return;
+            }
+            ClientCommand::RequestMetrics => {
+                if let Ok(guard) = self.inner.lock() {
+                    let targets = guard.sessions.iter().map(crate::metrics::Target::from).collect();
+                    let _ = self.metrics.try_send(targets);
+                }
+                return;
+            }
             ClientCommand::SpawnBuiltin {
                 project_index,
                 driver,
@@ -751,6 +856,30 @@ impl MuxHub {
                     persist_inner(&mut guard);
                 }
             }
+            ClientCommand::OpenLink { session_num, target } => {
+                broadcast_snap = false;
+                let context = self.inner.lock().ok().and_then(|g| {
+                    let project = if let Some(num) = session_num {
+                        g.sessions.iter().find(|s| s.num == num)?.project_dir.clone()
+                    } else if target.starts_with("https://") || target.starts_with("http://") {
+                        g.workspace.projects.get(g.selected_project_index)?.path.clone()
+                    } else {
+                        return None;
+                    };
+                    Some((project, g.desktop_tx.is_some(), g.workspace.layout.language == "en"))
+                });
+                if let Some((project, desktop, en)) = context
+                    && (!desktop || crate::terminal_link::open(&project, &target).is_err())
+                {
+                    let message = match (desktop, en) {
+                        (false, true) => "Opening links requires the desktop app",
+                        (false, false) => "请在桌面应用中打开链接",
+                        (true, true) => "Cannot open link: check the path or protocol",
+                        (true, false) => "无法打开链接，请检查路径或协议",
+                    };
+                    toast = Some(("error".into(), message.into()));
+                }
+            }
             ClientCommand::ResizePty {
                 session_num,
                 cols,
@@ -899,6 +1028,7 @@ impl MuxHub {
             ClientCommand::SetFont {
                 font_family,
                 font_size,
+                text_density,
             } => {
                 if let Ok(mut guard) = self.inner.lock() {
                     let trimmed = font_family.trim();
@@ -906,6 +1036,7 @@ impl MuxHub {
                         guard.workspace.layout.font_family = trimmed.to_string();
                     }
                     guard.workspace.layout.font_size = font_size.clamp(10, 28);
+                    guard.workspace.layout.text_density = text_density;
                     persist_inner(&mut guard);
                 }
             }
@@ -950,6 +1081,21 @@ impl MuxHub {
                             focus_or_place_session(&mut guard, num, None);
                         }
                     }
+                    persist_inner(&mut guard);
+                }
+            }
+            ClientCommand::ResizePanes { layout, sizes } => {
+                if let Ok(mut guard) = self.inner.lock()
+                    && matches!(layout.as_str(), "split-h" | "split-v" | "main-stack" | "grid-4" | "grid-stack")
+                    && sizes.iter().all(|&v| v <= 1000)
+                {
+                    guard.workspace.layout.pane_sizes.insert(layout, sizes);
+                    persist_inner(&mut guard);
+                }
+            }
+            ClientCommand::ResizeHookDrawer { height } => {
+                if let Ok(mut guard) = self.inner.lock() {
+                    guard.workspace.layout.hook_drawer_height = height;
                     persist_inner(&mut guard);
                 }
             }
@@ -1095,6 +1241,11 @@ impl MuxHub {
             )
         };
 
+        if profile.driver == AgentKind::Agy {
+            anyhow::ensure!(!profile.args.iter().any(|a| a == "--server" || a == "--no-server=false"),
+                "Antigravity shared server cannot isolate pane hooks. Remove --server or --no-server=false.");
+            crate::drivers::agy::install()?;
+        }
         let sid = format!("s{num}");
         let mut key = [0u8; 32];
         getrandom::fill(&mut key)?;
@@ -1218,11 +1369,27 @@ impl MuxHub {
                     if let Ok(mut guard) = hub.inner.lock() {
                         let active_num = guard.active_session_num;
                         let mut title_changed = false;
-                        for sess in &mut guard.sessions {
+                        let HubInner { sessions, hook_logs, .. } = &mut *guard;
+                        for sess in sessions {
                             let before = sess.conversation_title().map(str::to_owned);
                             let is_focused = active_num == Some(sess.num);
+                            let was_urgent = sess.state.is_urgent();
                             if sess.poll_lifecycle(is_focused) {
                                 changed = true;
+                                if sess.kind == AgentKind::Agy && !was_urgent
+                                    && let AgentState::NeedsApproval { prompt } = &sess.state
+                                {
+                                    if hook_logs.len() >= MAX_HOOK_LOGS { hook_logs.pop_front(); }
+                                    hook_logs.push_back(HookLogEntry {
+                                        timestamp: crate::ipc::server::format_hms_now(),
+                                        session_id: sess.id.clone(),
+                                        resume_id: None,
+                                        driver: sess.kind,
+                                        event_name: "PTY Approval".into(),
+                                        summary: prompt.clone(),
+                                        transition: HookTransition::ApprovalNeeded { prompt: prompt.clone() },
+                                    });
+                                }
                             }
                             if sess.conversation_title() != before.as_deref() {
                                 title_changed = true;
@@ -1477,14 +1644,17 @@ fn build_snapshot(inner: &HubInner) -> UiSnapshot {
         ipc_addr: inner.ipc_addr.to_string(),
         sidebar_width: inner.workspace.layout.sidebar_width,
         show_hook_drawer: inner.workspace.layout.show_hook_drawer,
+        hook_drawer_height: inner.workspace.layout.hook_drawer_height,
         language: inner.workspace.layout.language.clone(),
         theme: inner.workspace.layout.theme,
         font_family: inner.workspace.layout.font_family.clone(),
         font_size: inner.workspace.layout.font_size,
+        text_density: inner.workspace.layout.text_density,
         is_maximized: inner.is_maximized,
         is_fullscreen: inner.is_fullscreen,
         native_window: inner.desktop_tx.is_some(),
         grid_mode: inner.workspace.layout.grid_mode.clone(),
+        pane_sizes: inner.workspace.layout.pane_sizes.clone(),
         main_slot: inner.workspace.layout.main_slot,
         pane_slots,
         active_session_num: inner.active_session_num,

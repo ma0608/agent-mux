@@ -1,9 +1,14 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 pub mod config;
+mod definitions;
 pub mod drivers;
 pub mod hub;
 pub mod ipc;
+mod metrics;
+mod project_files;
+mod terminal_link;
+mod usage;
 pub mod pty;
 pub mod server;
 
@@ -161,7 +166,10 @@ fn run_desktop(
 
     let builder = WebViewBuilder::new()
         .with_background_color((11, 17, 32, 255))
-        .with_url(&launch_url);
+        .with_url(&launch_url)
+        // Clipboard permission belongs only to this local UI, not external links.
+        .with_navigation_handler(move |url| url == launch_url)
+        .with_clipboard(true);
 
     #[cfg(not(target_os = "linux"))]
     let webview = builder
@@ -390,6 +398,27 @@ mod tests {
         let addr = server.addr().to_string();
         let token = server.token().to_string();
 
+        let conversation = "019abcde-1234-7000-8000-123456789012";
+        for (event, expected) in [
+            ("SessionStart", HookTransition::Idle),
+            ("PreInvocation", HookTransition::Thinking { detail: Some("test".into()) }),
+            ("PreToolUse", HookTransition::ToolStarted { tool: "read_file".into(), detail: String::new() }),
+            ("PostToolUse", HookTransition::ToolFinished { tool: "read_file".into(), ok: true, detail: None }),
+            ("Stop", HookTransition::TurnCompleted { summary: None }),
+        ] {
+            run_hook_cli(&[
+                "emit".into(), "--addr".into(), addr.clone(), "--token".into(), token.clone(),
+                "--session".into(), "s2".into(), "--driver".into(), "agy".into(),
+                "--payload".into(), serde_json::json!({
+                    "hookEventName":event, "conversationId":conversation,
+                    "lastUserInput":"test", "toolCall":{"name":"read_file"}
+                }).to_string(),
+            ]);
+            let entry = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(entry.resume_id.as_deref(), Some(conversation));
+            assert_eq!(entry.transition, expected);
+        }
+
         let code = run_hook_cli(&[
             "emit".into(),
             "--addr".into(),
@@ -493,6 +522,13 @@ mod tests {
             name_key: "test-session-capability".into(),
         };
 
+        let agy = AgentLaunchProfile::from_command_line(None, "agy --mode plan", None).unwrap();
+        assert_eq!(agy.driver, AgentKind::Agy);
+        let agy_spec = drivers::build_spawn_spec(&agy, &ctx).unwrap();
+        assert_eq!(agy_spec.program, "agy");
+        assert_eq!(agy_spec.args, ["--no-server", "--mode", "plan"]);
+        assert!(agy_spec.envs.iter().any(|(k, v)| k == "AGENT_MUX_DRIVER" && v == "agy"));
+
         let custom_claude = AgentLaunchProfile::from_command_line(
             Some("claude-auto"),
             r#""D:\tools\claude-wrapper.cmd" --model opus --append-system-prompt "be concise""#,
@@ -551,11 +587,14 @@ mod tests {
             layout: LayoutState {
                 sidebar_width: 310,
                 show_hook_drawer: false,
+                hook_drawer_height: Some(234),
                 language: "en".to_string(),
                 theme: crate::config::Theme::Light,
                 font_family: "JetBrainsMono NF".to_string(),
                 font_size: 15,
+                text_density: crate::config::TextDensity::Roomy,
                 grid_mode: "grid-4".into(),
+                pane_sizes: Default::default(),
                 pane_slots: vec![0, 0, 1, 0],
                 main_slot: Some(2),
                 active_session: Some(0),
@@ -580,10 +619,13 @@ mod tests {
         assert_eq!(reloaded.layout.pane_slots, [0, 0, 1, 0]);
         assert_eq!(reloaded.layout.main_slot, Some(2));
         assert!(!reloaded.layout.show_hook_drawer);
+        assert_eq!(reloaded.layout.hook_drawer_height, Some(234));
         assert_eq!(reloaded.layout.language, "en");
         assert_eq!(reloaded.layout.theme, crate::config::Theme::Light);
+        assert_eq!(reloaded.layout.text_density, crate::config::TextDensity::Roomy);
         let legacy: LayoutState = toml::from_str("language = 'en'").unwrap();
         assert_eq!(legacy.theme, crate::config::Theme::Dark);
+        assert_eq!(legacy.text_density, crate::config::TextDensity::Comfortable);
         assert_eq!(reloaded.custom_agents, vec![profile.clone()]);
         assert_eq!(reloaded.saved_sessions[0].profile, profile);
         assert_eq!(reloaded.saved_sessions[0].agent_title.as_deref(), Some("重构登录鉴权"));
@@ -702,6 +744,9 @@ mod tests {
         };
         assert_eq!(snap()["pane_slots"], serde_json::json!([2, null, 1]));
 
+        hub.handle_command(ClientCommand::ResizePanes {
+            layout: "main-stack".into(), sizes: [650, 420, 1000],
+        });
         hub.handle_command(ClientCommand::SetMainPane { slot: Some(0) });
         hub.handle_command(ClientCommand::SelectSession { session_num: 1 });
         assert_eq!(snap()["main_slot"], 0);
@@ -729,6 +774,7 @@ mod tests {
             _ => panic!("expected snapshot frame"),
         };
         let before = snapshot();
+        assert_eq!(before["pane_sizes"]["main-stack"], serde_json::json!([650, 420, 1000]));
         assert_eq!(before["sessions"], serde_json::json!([]));
         let history = before["projects"][0]["history"].as_array().unwrap();
         assert_eq!(history.len(), 2);
@@ -756,6 +802,41 @@ mod tests {
         let saved: WorkspaceConfig = toml::from_str(&fs::read_to_string(&tmp).unwrap()).unwrap();
         assert_eq!(saved.saved_sessions.len(), 2);
         let _ = fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn project_files_http_requires_auth_and_the_selected_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("demo");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("中文.md"), "# test").unwrap();
+        let workspace = WorkspaceConfig {
+            file_path: dir.path().join("workspace.toml"),
+            layout: LayoutState::default(),
+            projects: vec![crate::config::ProjectEntry::from_path(&project)],
+            custom_agents: vec![],
+            saved_sessions: vec![],
+        };
+        let hub = MuxHub::start(workspace, false, None).unwrap();
+        let server = UiServer::start(hub.clone()).unwrap();
+        let fetch = |name: &str, token: &str| {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("token", token)
+                .append_pair("project", name)
+                .append_pair("op", "read")
+                .append_pair("path", "中文.md")
+                .finish();
+            let mut socket = TcpStream::connect(server.addr()).unwrap();
+            write!(socket, "GET /api/files?{query} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).unwrap();
+            response
+        };
+        let name = hub.selected_project_dir().unwrap();
+        assert!(fetch(name.to_str().unwrap(), "").starts_with("HTTP/1.1 403"));
+        assert!(fetch(dir.path().to_str().unwrap(), server.token()).contains("project_changed"));
+        assert!(fetch(name.to_str().unwrap(), server.token()).contains("# test"));
+        hub.shutdown_all();
     }
 
     #[test]

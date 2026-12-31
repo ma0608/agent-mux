@@ -138,6 +138,10 @@ fn generate_session_token() -> String {
 /// Never fails with a non-zero exit code on network/parse glitches so host agents are never blocked.
 pub fn run_hook_cli(args: &[String]) -> i32 {
     let _ = try_emit_hook(args);
+    if args.windows(2).any(|pair| pair == ["--driver", "agy"]) {
+        // A telemetry failure must never authorize, deny, or retry an action.
+        let _ = std::io::stdout().write_all(b"{}\n");
+    }
     0
 }
 
@@ -195,7 +199,13 @@ fn try_emit_hook(args: &[String]) -> Result<()> {
         return Ok(());
     }
 
-    let raw_payload = if let Some(p) = positional_payload {
+    let raw_payload = if driver == AgentKind::Agy {
+        match positional_payload {
+            Some(p) => drivers::agy::compact(p.as_bytes())?,
+            None if !std::io::stdin().is_terminal() => drivers::agy::compact(std::io::stdin().lock())?,
+            None => return Ok(()),
+        }
+    } else if let Some(p) = positional_payload {
         p
     } else if !std::io::stdin().is_terminal() {
         let mut buf = String::new();

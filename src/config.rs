@@ -29,12 +29,24 @@ pub enum Theme {
     Dark,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextDensity {
+    Compact,
+    Roomy,
+    #[default]
+    #[serde(other)]
+    Comfortable,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayoutState {
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: u16,
     #[serde(default = "default_true")]
     pub show_hook_drawer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_drawer_height: Option<u16>,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default)]
@@ -43,8 +55,13 @@ pub struct LayoutState {
     pub font_family: String,
     #[serde(default = "default_font_size")]
     pub font_size: u16,
+    #[serde(default)]
+    pub text_density: TextDensity,
     #[serde(default = "default_grid_mode")]
     pub grid_mode: String,
+    // Column divider and up to two row dividers, in thousandths of the stage.
+    #[serde(default)]
+    pub pane_sizes: std::collections::BTreeMap<String, [u16; 3]>,
     #[serde(default)]
     // TOML arrays cannot contain null: 0 is vacant, N refers to saved_sessions[N - 1].
     pub pane_slots: Vec<usize>,
@@ -104,11 +121,14 @@ impl Default for LayoutState {
         Self {
             sidebar_width: default_sidebar_width(),
             show_hook_drawer: true,
+            hook_drawer_height: None,
             language: default_language(),
             theme: Theme::default(),
             font_family: default_terminal_font(),
             font_size: default_font_size(),
+            text_density: TextDensity::default(),
             grid_mode: default_grid_mode(),
+            pane_sizes: Default::default(),
             pane_slots: Vec::new(),
             main_slot: None,
             active_session: None,

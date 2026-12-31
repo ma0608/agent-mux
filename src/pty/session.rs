@@ -1,3 +1,4 @@
+use super::agy::ApprovalScreen;
 use super::prompt::{prompt_title, PromptDraft};
 use crate::drivers::{self, truncate_chars, DriverContext, SpawnSpec};
 use crate::ipc::protocol::{AgentKind, AgentLaunchProfile, AgentState, HookTransition};
@@ -27,6 +28,7 @@ pub struct PtySession {
     pub hook_mode_desc: String,
     pub state: AgentState,
     pub state_since: Instant,
+    pub(crate) activity: crate::metrics::Activity,
     pub has_hook_telemetry: bool,
     pub osc_title: String,
     pub auto_title: Option<String>,
@@ -36,6 +38,8 @@ pub struct PtySession {
     pub custom_title: Option<String>,
 
     prompt: PromptDraft,
+    agy_screen: Option<Arc<Mutex<ApprovalScreen>>>,
+    agy_prompt_visible: bool,
     hook_turn_active: bool,
     has_task_title: bool,
     omp_session_prefix: Option<String>,
@@ -64,8 +68,9 @@ impl PtySession {
         rows: u16,
         on_output: PtyOutputCallback,
     ) -> Result<Self> {
-        let cols = cols.max(20);
-        let rows = rows.max(6);
+        // Match xterm's FitAddon limits even for small stacked panes.
+        let cols = cols.max(2);
+        let rows = rows.max(1);
         let kind = profile.driver;
         let spec: SpawnSpec = drivers::build_spawn_spec(&profile, ctx)?;
 
@@ -120,6 +125,19 @@ impl PtySession {
         let output_history = Arc::new(Mutex::new(VecDeque::with_capacity(32 * 1024)));
         let last_output_ms = Arc::new(AtomicU64::new(now_epoch_ms()));
 
+        let agy_screen = (kind == AgentKind::Agy)
+            .then(|| Arc::new(Mutex::new(ApprovalScreen::new(rows, cols))));
+        let on_output: PtyOutputCallback = if let Some(screen) = agy_screen.clone() {
+            Arc::new(move |num, bytes| {
+                if let Ok(mut screen) = screen.lock() {
+                    screen.process(bytes);
+                }
+                on_output(num, bytes);
+            })
+        } else {
+            on_output
+        };
+
         spawn_pty_reader_thread(
             num,
             ctx.session_id.clone(),
@@ -140,6 +158,7 @@ impl PtySession {
             hook_mode_desc: spec.hook_mode_desc,
             state: AgentState::Idle,
             state_since: Instant::now(),
+            activity: Default::default(),
             has_hook_telemetry: false,
             osc_title: String::new(),
             auto_title: None,
@@ -148,6 +167,8 @@ impl PtySession {
             name_key: ctx.name_key.clone(),
             custom_title: None,
             prompt: PromptDraft::default(),
+            agy_screen,
+            agy_prompt_visible: false,
             hook_turn_active: false,
             has_task_title: false,
             omp_session_prefix: None,
@@ -163,6 +184,13 @@ impl PtySession {
             size: (cols, rows),
             _overlay: spec.overlay,
         })
+    }
+
+    pub(crate) fn live_pid(&self) -> Option<u32> {
+        if matches!(self.state, AgentState::Exited { .. }) {
+            return None;
+        }
+        self.child.process_id()
     }
 
     pub fn label(&self) -> &str {
@@ -204,8 +232,14 @@ impl PtySession {
         if bytes.is_empty() {
             return Ok(false);
         }
-        let mut state_changed = self.capture_prompt_title_from_input(bytes);
-        if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
+        let answered = self.agy_screen.as_ref().is_some_and(|screen| {
+            screen.lock().is_ok_and(|mut screen| screen.answer(bytes))
+        });
+        if answered {
+            self.agy_prompt_visible = false;
+        }
+        let mut state_changed = !answered && self.capture_prompt_title_from_input(bytes);
+        if answered || bytes.contains(&b'\r') || bytes.contains(&b'\n') {
             self.last_user_submit = Some(Instant::now());
             if matches!(self.state, AgentState::NeedsApproval { .. })
                 && self.set_state(AgentState::Thinking)
@@ -221,18 +255,24 @@ impl PtySession {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
-        let cols = cols.max(10);
-        let rows = rows.max(4);
+        let cols = cols.max(2);
+        let rows = rows.max(1);
         if self.size == (cols, rows) {
             return;
         }
-        self.size = (cols, rows);
-        let _ = self.master.resize(PtySize {
+        if self.master.resize(PtySize {
             rows,
             cols,
             pixel_width: 0,
             pixel_height: 0,
-        });
+        }).is_ok() {
+            self.size = (cols, rows);
+            if let Some(screen) = &self.agy_screen
+                && let Ok(mut screen) = screen.lock()
+            {
+                screen.resize(rows, cols);
+            }
+        }
     }
 
     pub fn mark_focused(&mut self) -> bool {
@@ -288,6 +328,12 @@ impl PtySession {
             HookTransition::Info { .. } => return false,
             _ => self.hook_turn_active = true,
         }
+        if let Some(screen) = &self.agy_screen
+            && let Ok(mut screen) = screen.lock()
+        {
+            screen.dismiss();
+            self.agy_prompt_visible = false;
+        }
         match transition {
             HookTransition::Thinking { detail } => {
                 let changed = self.accept_prompt(detail.as_deref());
@@ -299,13 +345,18 @@ impl PtySession {
                     detail: detail.clone(),
                 })
             }
-            HookTransition::ToolFinished { .. } => self.set_state(AgentState::Thinking),
+            HookTransition::ToolFinished { ok, .. } => {
+                self.activity.tools += 1;
+                self.activity.failures += u64::from(!ok);
+                self.set_state(AgentState::Thinking)
+            }
             HookTransition::ApprovalNeeded { prompt } => {
                 self.set_state(AgentState::NeedsApproval {
                     prompt: prompt.clone(),
                 })
             }
             HookTransition::TurnCompleted { summary } => {
+                self.activity.turns += 1;
                 let changed = self.accept_prompt(summary.as_deref());
                 let st_changed = if is_focused {
                     self.set_state(AgentState::Idle)
@@ -329,6 +380,21 @@ impl PtySession {
             }
         } else {
             return false;
+        }
+
+        if let Some(screen) = &self.agy_screen {
+            let prompt = screen.lock().ok().and_then(|mut screen| screen.prompt());
+            if let Some(prompt) = prompt {
+                self.agy_prompt_visible = true;
+                if matches!(&self.state, AgentState::NeedsApproval { prompt: current } if current == prompt) {
+                    return false;
+                }
+                return self.set_state(AgentState::NeedsApproval { prompt: prompt.to_owned() });
+            }
+            if self.agy_prompt_visible {
+                self.agy_prompt_visible = false;
+                return self.set_state(AgentState::Thinking);
+            }
         }
 
         let title_synced = self.poll_external_session_title();
@@ -671,6 +737,19 @@ pub fn resolve_program_on_path(program: &str) -> String {
                     if candidate.is_file() {
                         return candidate.to_string_lossy().into_owned();
                     }
+                }
+            }
+        }
+        // A running desktop process may predate the CLI installer's PATH update.
+        if program.eq_ignore_ascii_case("agy") || program.eq_ignore_ascii_case("agy.exe") {
+            for (base, relative) in [
+                ("USERPROFILE", ".gemini/bin/agy.exe"),
+                ("LOCALAPPDATA", "agy/bin/agy.exe"),
+            ] {
+                let Some(dir) = std::env::var_os(base) else { continue };
+                let agy = Path::new(&dir).join(relative);
+                if agy.is_file() {
+                    return agy.to_string_lossy().into_owned();
                 }
             }
         }

@@ -166,6 +166,38 @@ fn handle_connection(stream: TcpStream, expected_token: &str, hub: MuxHub) -> Re
     };
 
     match path {
+        "/api/files" => {
+            // Check against the live selection; never use a client-supplied root.
+            // Release the hub lock before directory traversal or symbol lookup.
+            let root = hub.selected_project_dir();
+            let project = url::form_urlencoded::parse(query.as_bytes())
+                .find(|(key, _)| key == "project")
+                .map(|(_, value)| value);
+            let result = match (root, project) {
+                (Some(root), Some(name)) if root.to_string_lossy() == name => {
+                    crate::project_files::request(&root, query)
+                }
+                _ => Err("project_changed"),
+            };
+            let body = result.unwrap_or_else(|error| serde_json::json!({ "error": error }));
+            write_http_response(stream, "200 OK", "application/json", &serde_json::to_vec(&body)?, None)
+        }
+        "/files.css" => write_http_response(
+            stream, "200 OK", "text/css; charset=utf-8", include_bytes!("../assets/files.css"), None,
+        ),
+        "/files.js" | "/file-renderer.js" | "/vendor/highlight.min.js"
+        | "/vendor/mermaid.min.js" | "/vendor/mermaid-hand-drawn.min.js"
+        | "/vendor/markdown-it.min.js" => {
+            let script: &[u8] = match path {
+                "/files.js" => include_bytes!("../assets/files.js"),
+                "/file-renderer.js" => include_bytes!("../assets/file-renderer.js"),
+                "/vendor/highlight.min.js" => include_bytes!("../assets/vendor/highlight.min.js"),
+                "/vendor/mermaid.min.js" => include_bytes!("../assets/vendor/mermaid.min.js"),
+                "/vendor/mermaid-hand-drawn.min.js" => include_bytes!("../assets/vendor/mermaid-hand-drawn.min.js"),
+                _ => include_bytes!("../assets/vendor/markdown-it.min.js"),
+            };
+            write_http_response(stream, "200 OK", "application/javascript; charset=utf-8", script, None)
+        }
         "/" | "/index.html" => write_http_response(
             stream,
             "200 OK",

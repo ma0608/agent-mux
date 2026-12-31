@@ -15,15 +15,18 @@ pub enum AgentKind {
     Claude,
     Omp,
     Codex,
+    #[serde(alias = "antigravity")]
+    Agy,
     #[serde(alias = "generic")]
     Shell,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 4] = [
+    pub const ALL: [AgentKind; 5] = [
         AgentKind::Claude,
         AgentKind::Omp,
         AgentKind::Codex,
+        AgentKind::Agy,
         AgentKind::Shell,
     ];
 
@@ -32,6 +35,7 @@ impl AgentKind {
             Self::Claude => "claude",
             Self::Omp => "omp",
             Self::Codex => "codex",
+            Self::Agy => "agy",
             Self::Shell => "shell",
         }
     }
@@ -41,6 +45,7 @@ impl AgentKind {
             Self::Claude => "Claude Code",
             Self::Omp => "omp",
             Self::Codex => "Codex CLI",
+            Self::Agy => "Antigravity CLI",
             Self::Shell => "Terminal Shell",
         }
     }
@@ -50,6 +55,7 @@ impl AgentKind {
             Self::Claude => "claude (--settings)",
             Self::Omp => "omp (--hook)",
             Self::Codex => "codex (--config hooks)",
+            Self::Agy => "agy (hooks.json + PTY)",
             Self::Shell => "generic (ENV + PTY)",
         }
     }
@@ -59,6 +65,7 @@ impl AgentKind {
             "claude" | "claude-code" => Self::Claude,
             "omp" => Self::Omp,
             "codex" => Self::Codex,
+            "agy" | "antigravity" => Self::Agy,
             _ => Self::Shell,
         }
     }
@@ -191,6 +198,8 @@ pub fn detect_driver_from_program(program: &str) -> AgentKind {
         AgentKind::Omp
     } else if stem == "codex" || stem.starts_with("codex-") || stem.starts_with("codex_") {
         AgentKind::Codex
+    } else if stem == "agy" {
+        AgentKind::Agy
     } else {
         AgentKind::Shell
     }

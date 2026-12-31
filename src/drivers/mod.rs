@@ -1,3 +1,4 @@
+pub(crate) mod agy;
 pub mod claude;
 pub mod codex;
 pub mod generic;
@@ -66,6 +67,7 @@ pub fn build_spawn_spec(profile: &AgentLaunchProfile, ctx: &DriverContext) -> Re
         AgentKind::Claude => claude::prepare_spawn(ctx)?,
         AgentKind::Codex => codex::prepare_spawn(ctx)?,
         AgentKind::Omp => omp::prepare_spawn(ctx, &profile.args)?,
+        AgentKind::Agy => agy::prepare_spawn(ctx, &profile.args),
         AgentKind::Shell => generic::prepare_spawn(ctx)?,
     };
     if let Some(custom_prog) = &profile.program
@@ -103,6 +105,7 @@ pub fn normalize_hook_message(msg: HookWireMessage) -> HookLogEntry {
         AgentKind::Omp => {
             omp::parse_hook(msg.event_hint.as_deref(), parsed_json.as_ref(), &msg.raw_payload)
         }
+        AgentKind::Agy => agy::parse(parsed_json.as_ref().unwrap_or(&Value::Null)),
         AgentKind::Shell => {
             generic::parse_hook(msg.event_hint.as_deref(), parsed_json.as_ref(), &msg.raw_payload)
         }
@@ -111,6 +114,7 @@ pub fn normalize_hook_message(msg: HookWireMessage) -> HookLogEntry {
     let resume_id = parsed_json.as_ref().and_then(|v| match msg.driver {
         AgentKind::Omp | AgentKind::Claude => v.get("session_id"),
         AgentKind::Codex => v.get("thread-id").or_else(|| v.get("session_id")),
+        AgentKind::Agy => agy::conversation(v),
         AgentKind::Shell => None,
     }).and_then(Value::as_str)
         .filter(|id| id.len() == 36 && id.bytes().enumerate().all(|(i, b)| {
@@ -215,7 +219,8 @@ pub fn extract_conversation_title_from_osc(
     }
 
     // Strip leading agent brand prefix ("Claude Code - ...", "omp : ...", "Codex — ...")
-    for brand in ["Claude Code", "claude code", "OpenAI Codex", "Codex", "codex", "Claude", "claude", "omp"] {
+    for brand in ["Claude Code", "claude code", "OpenAI Codex", "Codex", "codex", "Claude", "claude", "omp",
+        "Antigravity CLI", "Antigravity", "agy"] {
         if let Some(rest) = s.strip_prefix(brand) {
             let rest_trim = rest.trim_start();
             if let Some(after_sep) = rest_trim.strip_prefix([':', '-', '–', '—', '·', '|']) {
@@ -246,6 +251,8 @@ pub fn extract_conversation_title_from_osc(
         " - Codex",
         " — Codex",
         " - OpenAI Codex",
+        " - Antigravity CLI",
+        " - Antigravity",
     ] {
         if s.len() > suffix.len() && s.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase()) {
             s = s[..s.len() - suffix.len()].trim();
@@ -290,6 +297,9 @@ pub fn extract_conversation_title_from_osc(
                 | "claude code"
                 | "codex"
                 | "openai codex"
+                | "antigravity"
+                | "antigravity cli"
+                | "agy"
                 | "windows powershell"
                 | "powershell"
                 | "pwsh"
