@@ -1,7 +1,7 @@
 use crate::hub::WsBroadcaster;
 use crate::ipc::protocol::AgentKind;
 use crate::pty::session::PtySession;
-use crate::usage::{Usage, UsageReader};
+use crate::usage::{ContextPoint, Usage, UsageReader};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -24,10 +24,13 @@ pub(crate) struct Target {
     project: PathBuf,
     id: Option<String>,
     activity: Activity,
+    inspect: bool,
+    context_limit: Option<u64>,
+    context_used: Option<u64>,
 }
 
-impl From<&PtySession> for Target {
-    fn from(s: &PtySession) -> Self {
+impl Target {
+    pub(crate) fn new(s: &PtySession, selected: Option<u32>) -> Self {
         Self {
             num: s.num,
             pid: s.live_pid().map(Pid::from_u32),
@@ -35,6 +38,9 @@ impl From<&PtySession> for Target {
             project: s.project_dir.clone(),
             id: s.resume_id.clone(),
             activity: s.activity,
+            inspect: selected == Some(s.num),
+            context_limit: s.context_limit,
+            context_used: s.context_used,
         }
     }
 }
@@ -56,12 +62,25 @@ struct Sample {
     activity: Activity,
     usage_owner: u32,
     usage: Option<Usage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    models: Vec<Usage>,
 }
 
 #[derive(Serialize)]
-struct Report {
+struct ContextSeries<'a> {
+    num: u32,
+    id: Option<String>,
+    limit: Option<u64>,
+    used: Option<u64>,
+    points: Vec<&'a ContextPoint>,
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
     r#type: &'static str,
     sessions: Vec<Sample>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<ContextSeries<'a>>,
 }
 
 #[derive(Default)]
@@ -72,7 +91,7 @@ struct Sampler {
 }
 
 impl Sampler {
-    fn collect(&mut self, targets: Vec<Target>) -> Report {
+    fn collect(&mut self, targets: Vec<Target>) -> Report<'_> {
         let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
         let mut current = HashMap::new();
         if let Some(system) = self.system.as_mut()
@@ -96,6 +115,7 @@ impl Sampler {
             .retain(|num, _| targets.iter().any(|t| t.num == *num));
         let mut sessions: Vec<Sample> = Vec::with_capacity(targets.len());
         let mut conversations = HashMap::new();
+        let mut selected = None;
         for target in targets {
             let mut resources = Resources::default();
             if let Some(pid) = target.pid
@@ -130,7 +150,8 @@ impl Sampler {
             }
             // Two panes may resume the same conversation. Charge its usage once.
             let mut usage_owner = target.num;
-            let usage = target.id.and_then(|id| {
+            let mut models = Vec::new();
+            let usage = target.id.as_ref().and_then(|id| {
                 let index = *conversations
                     .entry((target.driver, id.clone()))
                     .or_insert(sessions.len());
@@ -138,24 +159,35 @@ impl Sampler {
                     usage_owner = first.num;
                     return first.usage.clone();
                 }
-                self.readers.entry(target.num).or_default().read(
-                    target.driver,
-                    &target.project,
-                    &id,
-                )
+                let reader = self.readers.entry(target.num).or_default();
+                let total = reader.read(target.driver, &target.project, id);
+                models = reader.models();
+                total
             });
+            if target.inspect {
+                selected = Some((target.num, target.id, usage_owner, target.context_limit, target.context_used));
+            }
             sessions.push(Sample {
                 num: target.num,
                 resources,
                 activity: target.activity,
                 usage_owner,
                 usage,
+                models,
             });
         }
         self.previous = current;
+        // Only send the requested timeline. A second pane on the same conversation
+        // shares the first pane's reader, but keeps its own live window limits.
+        let context = selected.map(|(num, id, owner, limit, used)| {
+            let points = id.as_ref().and_then(|_| self.readers.get(&owner))
+                .map(|reader| reader.context().collect()).unwrap_or_default();
+            ContextSeries { num, id, limit, used, points }
+        });
         Report {
             r#type: "metrics",
             sessions,
+            context,
         }
     }
 }

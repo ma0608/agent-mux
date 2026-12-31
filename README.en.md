@@ -4,12 +4,15 @@
 
 Agent Mux is a desktop terminal for Windows and macOS that groups Claude Code, omp, Codex, Antigravity CLI, and shell sessions by project. Ask an agent to review code in one pane, run tests in another, and use the live hook log to see which session is using a tool, waiting for approval, or finished.
 
-## Download v0.2.3
+## Downloads and versions
+
+**[Latest release](https://github.com/ma0608/agent-mux/releases/latest): v0.2.3** · **[Source on main](#run-from-source): v0.2.11**
+
+The installers below do not include the new [context dashboard and per-model usage](#cockpit). Build from `main` to use these features. This guide describes the main branch.
 
 - [Windows x64 installer (EXE)](https://github.com/ma0608/agent-mux/releases/download/v0.2.3/Agent-Mux-0.2.3-windows-x64-setup.exe)
 - [macOS 12+ universal installer (DMG, Apple Silicon and Intel)](https://github.com/ma0608/agent-mux/releases/download/v0.2.3/Agent-Mux-0.2.3-macos-universal.dmg)
-
-[Latest release](https://github.com/ma0608/agent-mux/releases/latest) · [v0.2.3 SHA-256 checksums](https://github.com/ma0608/agent-mux/releases/download/v0.2.3/SHA256SUMS.txt)
+- [v0.2.3 SHA-256 checksums](https://github.com/ma0608/agent-mux/releases/download/v0.2.3/SHA256SUMS.txt)
 
 The macOS app is not notarized by Apple. Open the DMG and drag Agent Mux to Applications.
 
@@ -19,7 +22,10 @@ The macOS app is not notarized by Apple. Open the DMG and drag Agent Mux to Appl
 
 ## Run from source
 
-On Windows 10 or 11 x64, install [stable Rust](https://rustup.rs/) with the MSVC toolchain, Visual Studio C++ Build Tools, the Windows SDK, and the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+Install [stable Rust](https://rustup.rs/) and the tools for your platform:
+
+- **Windows 10/11 x64**: Choose the MSVC toolchain and install Visual Studio C++ Build Tools, the Windows SDK, and the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+- **macOS**: Run `xcode-select --install` to install the Xcode Command Line Tools.
 
 ```powershell
 git clone https://github.com/ma0608/agent-mux.git
@@ -27,21 +33,50 @@ cd agent-mux
 cargo run --locked --release
 ```
 
-Agent Mux doesn't bundle agents or models. Install and sign in to the CLIs you want to use. Check that `claude`, `omp`, `codex`, or `agy` runs in PowerShell. You can use a plain shell without a model account.
+## First session
+
+Agent Mux doesn't bundle agents or models. Install and sign in to the CLIs you want to use. Check that `claude`, `omp`, `codex`, or `agy` runs in your terminal. You can use a plain shell without a model account.
+
+1. Click **Open Folder** to add a project. Select it and launch an agent from the lower left, or save a command and its arguments as a preset.
+2. Start a new conversation, continue the most recent one, or pick one from the agent's history. Double-click a tab to rename it. Manual names take precedence over automatic titles.
+3. Choose a single pane, a horizontal or vertical split, a main pane with a side stack, or a four-pane grid. Drag dividers to resize panes or promote any pane to the main position. Press `F11` to toggle fullscreen.
+4. Open **Hooks**. Drag its top edge to resize the stream. Release to save the height, or double-click to reset. “Callback received” means the session has sent an event. If Codex is waiting for a callback, review the Agent Mux commands and their permissions in `/hooks`.
+
+### Antigravity CLI
 
 [Antigravity CLI](https://antigravity.google/docs/cli/reference) supports new conversations, continuing the latest conversation and reopening by ID. Native callbacks supply the ID. Without one, history activation continues the project's most recent conversation. Use `/resume` in `agy` to switch.
 
 On first launch, Agent Mux adds `agent-mux-cli` to `~/.gemini/config/hooks.json` without replacing other hooks or storing tokens. Each pane uses `--no-server` to isolate callbacks. Inspect the registration with `/hooks`. Tool, invocation and stop events come from [native hooks](https://antigravity.google/docs/hooks). `PTY Approval` indicates a detected terminal prompt; it never grants permission. To remove the integration, delete only the `agent-mux-cli` entry. Launching `agy` from Agent Mux registers it again.
 
-## First session
+## Cockpit
 
-1. Click **Open Folder** to add a project. Select it and launch an agent from the lower left, or save a command and its arguments as a preset.
-2. Start a new conversation, continue the most recent one, or pick one from the agent's history. Double-click a tab to rename it. Manual names take precedence over automatic titles.
-3. Choose a single pane, a horizontal or vertical split, a main pane with a side stack, or a four-pane grid. Promote any pane to the main position. Press `F11` to toggle fullscreen.
-4. Open **Hooks**. Drag its top edge to resize the stream. Release to save the height, or double-click to reset. “Callback received” means the session has sent an event. If Codex is waiting for a callback, review the Agent Mux commands and their permissions in `/hooks`.
-5. Open **Cockpit** (`Ctrl+Shift+M`). **All models** groups local omp, Claude Code and Codex JSONL history and Antigravity CLI SQLite usage across projects, even with no active sessions. Antigravity's local format is undocumented; unsupported usage and costs are not estimated. Click **Refresh usage** to rescan. **Current sessions** refreshes process resources and usage every two seconds. CPU is per core (100% each). Summed process-tree RSS can count shared memory more than once.
+Press `Ctrl+Shift+M` to open the cockpit. **Window usage** measures the current context. **Cumulative usage** adds up every request, so repeatedly sending the same context can take the total well beyond the window limit.
 
-Local conversation totals include earlier turns after resume. The overview counts each conversation once. Cache hit rate is cache reads divided by uncached input plus cache reads and writes. Costs reflect client reports, not invoices. Tool completions, failures and turns count hooks received since launch. `—` means unavailable.
+| View | What it shows | When it updates |
+| --- | --- | --- |
+| All models | Historical usage, date range and known costs across projects, even with no active sessions | On open or when you click **Refresh usage** |
+| Current sessions | Model usage, CPU, memory and tool activity by session | Every two seconds |
+| Context | Window usage, remaining space, input trends for the last 96 requests and recorded compactions | Live for the selected session; click **Expand** for a larger view |
+
+### Inspect a request
+
+Click a bar or use the arrow keys to move between requests. Jump to the largest increase or a compaction marker, then return to the latest request to resume live updates. Each bar shows one request's input, including cache.
+
+The window gauge uses the agent's latest reading or, if unavailable, the last request's input. Remaining space requires a reported limit. Categories are estimates based on visible local text and exclude private reasoning. Sessions with only usage records show a cache breakdown instead.
+
+### Per-model usage
+
+The tables in Current sessions and Context cover the **entire conversation**, including earlier turns after resume, not just the last 96 requests. Rows are sorted by total tokens. The overview counts each conversation once.
+
+- **Usage**: Compare request counts, uncached input, cache reads and writes, and output by model. Cache hit rate is cache reads divided by the sum of uncached input, cache reads and cache writes.
+- **Cost**: Amounts come from client reports, not invoices. Conversation-only costs are not split across models. A dash (`—`) means unavailable.
+- **Resources and events**: CPU is per core (100% each). Summed process-tree RSS can count shared memory more than once. Tool completions, failures and turns count hooks received since launch.
+
+### History cache
+
+The **All models** view reads local JSONL history from omp, Claude Code and Codex, and SQLite conversations from Antigravity CLI. Antigravity's local format is undocumented; unsupported usage and costs are not estimated.
+
+After the first scan, Agent Mux saves `workspaces.toml.usage-v1.cache` beside the configuration file. It stores file paths, sizes, modification times, reporting dates and model totals, not conversation text. After restart only new or changed conversations need parsing. Deleted files no longer count. To rebuild the cache, close the app, delete the cache file and reopen All models.
 
 ## Open a session in a specific pane
 
@@ -65,7 +100,7 @@ Click **Files** (`Ctrl+Shift+E`) in the top right to browse the selected project
 
 ## Data and privacy
 
-The default workspace file is `%APPDATA%\agent-mux\workspaces.toml`. It stores project paths, layout, session names, and launch arguments. Set `AGENT_MUX_CONFIG` to use a different file. Keep secrets out of command presets. Each CLI manages its own transcripts; removing a sidebar entry does not delete the underlying conversation files.
+The default workspace file is `%APPDATA%\agent-mux\workspaces.toml` on Windows or `~/.config/agent-mux/workspaces.toml` on macOS. It stores project paths, layout, session names, and launch arguments. Set `AGENT_MUX_CONFIG` to use a different file. Keep secrets out of command presets. Each CLI manages its own transcripts; removing a sidebar entry does not delete the underlying conversation files.
 
 Hook events travel over the local loopback interface. Logs can include prompt excerpts, paths, and tool arguments. Review them before sharing screenshots.
 

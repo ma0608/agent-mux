@@ -185,10 +185,14 @@ fn handle_connection(stream: TcpStream, expected_token: &str, hub: MuxHub) -> Re
         "/files.css" => write_http_response(
             stream, "200 OK", "text/css; charset=utf-8", include_bytes!("../assets/files.css"), None,
         ),
-        "/files.js" | "/file-renderer.js" | "/vendor/highlight.min.js"
+        "/context.css" => write_http_response(
+            stream, "200 OK", "text/css; charset=utf-8", include_bytes!("../assets/context.css"), None,
+        ),
+        "/context.js" | "/files.js" | "/file-renderer.js" | "/vendor/highlight.min.js"
         | "/vendor/mermaid.min.js" | "/vendor/mermaid-hand-drawn.min.js"
         | "/vendor/markdown-it.min.js" => {
             let script: &[u8] = match path {
+                "/context.js" => include_bytes!("../assets/context.js"),
                 "/files.js" => include_bytes!("../assets/files.js"),
                 "/file-renderer.js" => include_bytes!("../assets/file-renderer.js"),
                 "/vendor/highlight.min.js" => include_bytes!("../assets/vendor/highlight.min.js"),

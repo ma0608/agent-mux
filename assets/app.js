@@ -15,6 +15,7 @@
       metrics_btn: "驾驶舱",
       all_models: "全部模型",
       live_sessions: "当前会话",
+      context_tab: "上下文",
       history_scope: "本机全部项目 · 含历史会话",
       history_empty: "尚未找到包含模型用量的本地记录。",
       history_refresh: "刷新用量",
@@ -35,6 +36,9 @@
       metrics_focus_btn: "切换到此终端",
       metrics_usage_card: "对话累计用量 · 最近模型",
       metrics_model_unknown: "未解析模型",
+      model_breakdown: "各模型用量 · 整段会话",
+      model_column: "模型",
+      request_count: "请求数",
       metrics_hit_rate: "缓存命中率",
       metrics_hit_formula: "读取 / 总输入",
       metrics_total_tokens: "累计总 Token",
@@ -173,6 +177,7 @@
       metrics_btn: "Cockpit",
       all_models: "All models",
       live_sessions: "Current sessions",
+      context_tab: "Context",
       history_scope: "All local projects · Including history",
       history_empty: "No local model usage records found.",
       history_refresh: "Refresh usage",
@@ -193,6 +198,9 @@
       metrics_focus_btn: "Focus Terminal",
       metrics_usage_card: "Conversation totals · Latest model",
       metrics_model_unknown: "Model unreported",
+      model_breakdown: "Model usage · Entire conversation",
+      model_column: "Model",
+      request_count: "Requests",
       metrics_hit_rate: "Cache Hit Rate",
       metrics_hit_formula: "cache_read / total_in",
       metrics_total_tokens: "Total Tokens",
@@ -495,7 +503,16 @@
   const historyTab = document.getElementById("metrics-all");
   const sessionsTab = document.getElementById("metrics-current");
   const refreshHistory = document.getElementById("refresh-models");
-  let showingHistory = true;
+  const contextTab = document.getElementById("metrics-context");
+  let metricsView = "history";
+  const contextView = createContextView({
+    compact: formatCompactInt, exact: formatExactInt,
+    select(num) {
+      metricsSelectedNum = num;
+      renderContext();
+      requestMetricsNow();
+    },
+  });
   let metricsPollTimer = null;
   let metricsSelectedNum = null;
   let latestMetricsByNum = new Map();
@@ -2281,17 +2298,17 @@
   }
 
   function requestMetricsNow() {
-    if (showingHistory) {
+    if (metricsView === "history") {
       refreshHistory.disabled = true;
       metricsLiveTextEl.textContent = t().history_loading;
       sendCmd({ type: "request_model_history" });
     } else {
-      sendCmd({ type: "request_metrics" });
+      sendCmd({ type: "request_metrics", context_session: metricsView === "context" ? metricsSelectedNum : null });
     }
   }
 
   function renderModelHistory({ models, skipped, range, undated }) {
-    if (!isMetricsModalOpen() || !showingHistory) return;
+    if (!isMetricsModalOpen() || metricsView !== "history") return;
     const dict = t();
     refreshHistory.disabled = false;
     metricsLiveTextEl.textContent = dict.history_scope;
@@ -2306,11 +2323,6 @@
       : (zh ? "统计范围：暂无日期" : "Date range: unavailable");
     dateLabel.title = range ? range.map(ms => new Date(ms).toLocaleString()).join(" – ") : "";
     const sum = { input: 0, output: 0, cache_read: 0, cache_write: 0, cost: null };
-    const total = m => m.input + m.output + m.cache_read + m.cache_write;
-    const hit = m => {
-      const rate = computeCacheHitRate(m);
-      return rate == null ? dict.metrics_na : `${rate.toFixed(1)}%`;
-    };
     for (const m of models) {
       for (const key of ["input", "output", "cache_read", "cache_write"]) sum[key] += m[key];
       if (m.cost != null) sum.cost = (sum.cost ?? 0) + m.cost;
@@ -2318,14 +2330,32 @@
     metricsSummaryStripEl.classList.toggle("hidden", !models.length);
     metricsSummaryStripEl.replaceChildren(
       makeSumCell(dict.all_models, String(models.length)),
-      makeSumCell(dict.metrics_sum_tokens, formatCompactInt(total(sum))),
-      makeSumCell(dict.metrics_sum_hit, hit(sum)),
+      makeSumCell(dict.metrics_sum_tokens, formatCompactInt(modelTokens(sum))),
+      makeSumCell(dict.metrics_sum_hit, modelHit(sum)),
       makeSumCell(dict.metrics_tok_output, formatCompactInt(sum.output)),
       makeSumCell(dict.metrics_sum_cost, formatUsdCost(sum.cost) ?? dict.metrics_na)
     );
+    const note = document.createElement("p");
+    note.textContent = models.length ? dict.history_note : dict.history_empty;
+    if (undated) note.textContent += zh ? " · 无日期记录计入总量，不计入日期范围" : " · Undated usage included in totals only";
+    if (skipped) note.textContent += ` · ${dict.history_skipped}: ${skipped}`;
+    historyView.replaceChildren(...(models.length ? [modelTable(models, true), note] : [note]));
+  }
+
+  const modelTokens = m => m.input + m.output + m.cache_read + m.cache_write;
+
+  function modelHit(m) {
+    const rate = computeCacheHitRate(m);
+    return rate == null ? t().metrics_na : `${rate.toFixed(1)}%`;
+  }
+
+  function modelTable(models, history = false) {
+    const dict = t();
     const table = document.createElement("table");
+    table.className = "model-usage";
+    if (!history) table.createCaption().textContent = dict.model_breakdown;
     const header = table.createTHead().insertRow();
-    for (const label of [dict.all_models, dict.metrics_total_tokens, dict.metrics_tok_input,
+    for (const label of [dict.model_column, dict.metrics_total_tokens, dict.request_count, dict.metrics_tok_input,
       dict.metrics_tok_cache_read, dict.metrics_tok_cache_write, dict.metrics_tok_output,
       dict.metrics_hit_rate, dict.metrics_sum_cost]) {
       const th = document.createElement("th");
@@ -2338,25 +2368,48 @@
       const name = row.insertCell();
       name.textContent = m.model || dict.metrics_model_unknown;
       name.title = name.textContent;
-      for (const n of [total(m), m.input, m.cache_read, m.cache_write, m.output]) {
+      for (const n of [modelTokens(m), m.requests, m.input, m.cache_read, m.cache_write, m.output]) {
         const cell = row.insertCell();
-        cell.textContent = formatCompactInt(n);
-        cell.title = formatExactInt(n);
+        cell.textContent = n == null ? dict.metrics_na : formatCompactInt(n);
+        if (n != null) cell.title = formatExactInt(n);
       }
-      row.insertCell().textContent = hit(m);
+      row.insertCell().textContent = modelHit(m);
       row.insertCell().textContent = formatUsdCost(m.cost) ?? dict.metrics_na;
     }
-    const note = document.createElement("p");
-    note.textContent = models.length ? dict.history_note : dict.history_empty;
-    if (undated) note.textContent += zh ? " · 无日期记录计入总量，不计入日期范围" : " · Undated usage included in totals only";
-    if (skipped) note.textContent += ` · ${dict.history_skipped}: ${skipped}`;
-    historyView.replaceChildren(...(models.length ? [table, note] : [note]));
+    return table;
   }
 
-  function switchMetricsView(history) {
-    showingHistory = history;
+  function sessionModels(container, sample) {
+    const models = latestMetricsByNum.get(sample?.usage_owner)?.models;
+    container.classList.toggle("hidden", !models?.length);
+    if (!models?.length) {
+      container.replaceChildren();
+      return;
+    }
+    models.sort((a, b) => modelTokens(b) - modelTokens(a) || a.model.localeCompare(b.model));
+    container.replaceChildren(modelTable(models));
+  }
+
+  function renderContext(series) {
+    const sessions = (snapshot?.sessions || []).filter(s => s.driver !== "shell");
+    if (!sessions.some(s => s.num === metricsSelectedNum)) {
+      metricsSelectedNum = (sessions.find(s => s.num === snapshot?.active_session_num) || sessions[0])?.num ?? null;
+    }
+    metricsLiveTextEl.textContent = t().metrics_live_poll;
+    contextView.render(currentLang, sessions, metricsSelectedNum, series);
+    sessionModels(document.getElementById("ctx-models"), latestMetricsByNum.get(metricsSelectedNum));
+  }
+
+  function switchMetricsView(view) {
+    metricsView = view;
+    const history = view === "history";
+    const context = view === "context";
+    contextTab.setAttribute("aria-pressed", String(context));
+    modalMetricsEl.classList.toggle("context-open", context);
+    modalMetricsEl.classList.remove("context-expanded");
+    document.getElementById("context-view").classList.toggle("hidden", !context);
     historyTab.setAttribute("aria-pressed", String(history));
-    sessionsTab.setAttribute("aria-pressed", String(!history));
+    sessionsTab.setAttribute("aria-pressed", String(view === "sessions"));
     historyView.classList.toggle("hidden", !history);
     refreshHistory.classList.toggle("hidden", !history);
     document.getElementById("history-dates").textContent = "";
@@ -2369,14 +2422,16 @@
     if (history) {
       historyView.textContent = "";
     } else {
-      renderMetricsCockpit();
+      if (context) renderContext();
+      else renderMetricsCockpit();
       metricsPollTimer = setInterval(requestMetricsNow, 2000);
     }
     requestMetricsNow();
   }
 
-  historyTab.addEventListener("click", () => switchMetricsView(true));
-  sessionsTab.addEventListener("click", () => switchMetricsView(false));
+  historyTab.addEventListener("click", () => switchMetricsView("history"));
+  sessionsTab.addEventListener("click", () => switchMetricsView("sessions"));
+  contextTab.addEventListener("click", () => switchMetricsView("context"));
   refreshHistory.addEventListener("click", requestMetricsNow);
 
   function openMetricsModal() {
@@ -2402,7 +2457,7 @@
     hasReceivedMetrics = false;
     latestMetricsByNum.clear();
 
-    switchMetricsView(true);
+    switchMetricsView("history");
     historyTab.focus();
   }
 
@@ -2417,9 +2472,9 @@
     }
     latestMetricsByNum = nextMap;
     hasReceivedMetrics = true;
-    if (!showingHistory && isMetricsModalOpen()) {
-      renderMetricsCockpit();
-    }
+    if (!isMetricsModalOpen()) return;
+    if (metricsView === "sessions") renderMetricsCockpit();
+    if (metricsView === "context") renderContext(msg.context);
   }
 
   function makeSumCell(label, val, sub = "") {
@@ -2659,6 +2714,8 @@
   }
 
   function renderMetricsDetailPane(sess, m, dict) {
+    const breakdown = metricsDetailEl.querySelector(".model-scroll") || document.createElement("div");
+    breakdown.classList.add("model-scroll");
     metricsDetailEl.innerHTML = "";
 
     // 1. Detail Header
@@ -2867,6 +2924,8 @@
     }
 
     metricsDetailEl.appendChild(usageCard);
+    metricsDetailEl.appendChild(breakdown);
+    sessionModels(breakdown, m);
 
     // 3. System Resources & Execution Telemetry Side-by-Side Cards
     const sysGrid = document.createElement("div");
@@ -3096,7 +3155,7 @@
   });
 
   modalMetricsEl.addEventListener("keydown", (ev) => {
-    if (showingHistory) return;
+    if (metricsView !== "sessions") return;
     if (ev.key !== "ArrowDown" && ev.key !== "ArrowUp") return;
     const rows = [...metricsSessionListEl.querySelectorAll(".metrics-row")];
     if (rows.length < 2) return;

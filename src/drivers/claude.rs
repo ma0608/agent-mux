@@ -60,6 +60,24 @@ pub fn prepare_spawn(ctx: &DriverContext) -> Result<SpawnSpec> {
     })
 }
 
+pub(super) fn context_usage(event: &str, payload: &Value) -> (Option<u64>, Option<u64>) {
+    // Subagents can run a different model with their own context window.
+    if event == "SubagentStop" || payload["agent_id"].is_string() {
+        return (None, None);
+    }
+    let window = &payload["context_window"];
+    let limit = window["context_window_size"].as_u64().filter(|&n| n > 0);
+    // A resumed SessionStart can report usage without a window size.
+    let used = payload["context_tokens"].as_u64().or_else(|| {
+        // total_input_tokens / total_output_tokens are cumulative across requests.
+        let current = &window["current_usage"];
+        current["input_tokens"].as_u64()?
+            .checked_add(current["cache_read_input_tokens"].as_u64().unwrap_or(0))?
+            .checked_add(current["cache_creation_input_tokens"].as_u64().unwrap_or(0))
+    });
+    (limit, used)
+}
+
 pub fn parse_hook(
     event_hint: Option<&str>,
     payload: Option<&Value>,

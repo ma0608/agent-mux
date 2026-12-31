@@ -122,8 +122,19 @@ pub fn normalize_hook_message(msg: HookWireMessage) -> HookLogEntry {
         }))
         .map(str::to_owned);
 
+    let (context_limit, context_used) = match (msg.driver, parsed_json.as_ref()) {
+        (AgentKind::Omp, Some(v)) => (
+            v["context_limit"].as_u64().filter(|&n| n > 0),
+            v["context_used"].as_u64(),
+        ),
+        (AgentKind::Claude, Some(v)) => claude::context_usage(&event_name, v),
+        _ => (None, None),
+    };
+
     HookLogEntry {
         resume_id,
+        context_limit,
+        context_used,
         timestamp: format_hms_now(),
         session_id: msg.session_id,
         driver: msg.driver,
@@ -131,6 +142,44 @@ pub fn normalize_hook_message(msg: HookWireMessage) -> HookLogEntry {
         summary,
         transition,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn context_usage_distinguishes_empty_unknown_and_child_windows() {
+    let usage = |driver, event: &str, raw: &str| {
+        let entry = normalize_hook_message(HookWireMessage {
+            token: String::new(),
+            session_id: String::new(),
+            driver,
+            event_hint: Some(event.into()),
+            raw_payload: raw.into(),
+        });
+        (entry.context_limit, entry.context_used)
+    };
+    assert_eq!(
+        usage(AgentKind::Omp, "Stop", r#"{"context_limit":12345,"context_used":0}"#),
+        (Some(12345), Some(0)),
+    );
+    assert_eq!(
+        usage(AgentKind::Omp, "Stop", r#"{"context_limit":0,"context_used":-1}"#),
+        (None, None),
+    );
+    assert_eq!(
+        usage(AgentKind::Claude, "SessionStart", r#"{"context_tokens":4321}"#),
+        (None, Some(4321)),
+    );
+    let window = r#"{"context_window":{"context_window_size":98765}}"#;
+    assert_eq!(usage(AgentKind::Claude, "Stop", window), (Some(98765), None));
+    assert_eq!(usage(AgentKind::Claude, "SubagentStop", window), (None, None));
+    assert_eq!(
+        usage(AgentKind::Claude, "Stop", r#"{"context_window":{"total_input_tokens":90000,"total_output_tokens":8000}}"#),
+        (None, None),
+    );
+    assert_eq!(
+        usage(AgentKind::Claude, "Stop", r#"{"context_window":{"current_usage":{"input_tokens":100,"cache_read_input_tokens":42,"cache_creation_input_tokens":7}}}"#),
+        (None, Some(149)),
+    );
 }
 
 /// Fallback signal extractor for terminal OSC window titles (`\x1b]0;...\x07`).

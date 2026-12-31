@@ -1,6 +1,11 @@
 mod agy;
+mod context;
 pub(crate) mod history;
 use crate::ipc::protocol::AgentKind;
+#[cfg(test)]
+pub(crate) use context::ContextParts;
+pub(crate) use context::ContextPoint;
+use context::{MAX_POINTS, Timeline, native_limit};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -13,7 +18,7 @@ const REDISCOVER_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_ROOT_DIRS: usize = 512;
 const MAX_FILES_PER_DIR: usize = 2048;
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub(crate) struct Usage {
     pub model: String,
     pub input: u64,
@@ -37,7 +42,7 @@ impl Usage {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(PartialEq, Eq, Serialize, serde::Deserialize)]
 struct Source {
     path: PathBuf,
     len: u64,
@@ -79,18 +84,18 @@ struct SessionState {
     offset: u64,
     last_lookup: Option<Instant>,
     acc: Accumulator,
+    timeline: Timeline,
+    models: Vec<Usage>,
 }
 
-enum Accumulator {
-    Omp(OmpAcc),
-    Claude(ClaudeAcc),
-    Codex(CodexAcc),
+struct Accumulator {
+    driver: AgentKind,
+    conversation: history::Conversation,
 }
 
 #[derive(Default)]
 struct OmpAcc {
     model: Option<String>,
-    fallback_model: Option<String>,
     input: u64,
     output: u64,
     cache_read: u64,
@@ -112,7 +117,6 @@ struct ClaudeAcc {
     anon_requests: u64,
     anon_cost: f64,
     has_anon_cost: bool,
-    cost_state: Option<f64>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -123,6 +127,7 @@ struct ClaudeMsg {
     cache_write: u64,
     cost: Option<f64>,
     done: bool,
+    seq: u64,
 }
 
 #[derive(Default)]
@@ -144,40 +149,70 @@ struct CodexTotals {
 
 impl Accumulator {
     fn new(driver: AgentKind) -> Option<Self> {
-        match driver {
-            AgentKind::Omp => Some(Self::Omp(OmpAcc::default())),
-            AgentKind::Claude => Some(Self::Claude(ClaudeAcc::default())),
-            AgentKind::Codex => Some(Self::Codex(CodexAcc::default())),
-            AgentKind::Agy | AgentKind::Shell => None,
-        }
+        matches!(
+            driver,
+            AgentKind::Omp | AgentKind::Claude | AgentKind::Codex
+        )
+        .then(|| Self {
+            driver,
+            conversation: history::Conversation::default(),
+        })
     }
 
-    fn reset(&mut self) {
-        match self {
-            Self::Omp(a) => *a = OmpAcc::default(),
-            Self::Claude(a) => *a = ClaudeAcc::default(),
-            Self::Codex(a) => *a = CodexAcc::default(),
+    fn ingest_line(&mut self, line: &str, timeline: &mut Timeline) {
+        // Avoid decoding unrelated blobs, progress events, or mirrored Codex events.
+        let relevant: &[&str] = match self.driver {
+            AgentKind::Omp => &[
+                "\"message\"",
+                "\"model_change\"",
+                "\"custom_message\"",
+                "\"compaction\"",
+                "\"branch_summary\"",
+            ],
+            AgentKind::Claude => &["\"assistant\"", "\"user\"", "\"system\"", "\"cost-state\""],
+            AgentKind::Codex => &[
+                "\"token_count\"",
+                "\"turn_context\"",
+                "\"response_item\"",
+                "\"compacted\"",
+                "\"context_compacted\"",
+            ],
+            _ => return,
+        };
+        if !relevant.iter().any(|s| line.contains(*s)) {
+            return;
         }
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        self.conversation.ingest_live(self.driver, &row, timeline);
     }
 
-    fn ingest_line(&mut self, line: &str) {
-        match self {
-            Self::Omp(a) => a.ingest(line),
-            Self::Claude(a) => a.ingest(line),
-            Self::Codex(a) => a.ingest(line),
-        }
-    }
-
-    fn snapshot(&self) -> Option<Usage> {
-        match self {
-            Self::Omp(a) => a.snapshot(),
-            Self::Claude(a) => a.snapshot(),
-            Self::Codex(a) => a.snapshot(),
-        }
+    fn snapshot(&self, models: &[Usage]) -> Option<Usage> {
+        self.conversation.snapshot(self.driver, models)
     }
 }
 
 impl UsageReader {
+    pub(crate) fn models(&self) -> Vec<Usage> {
+        if let Some(state) = &self.state {
+            state.models.clone()
+        } else if let Some(snapshot) = &self.agy {
+            snapshot.models.values().cloned().collect()
+        } else {
+            Vec::new()
+        }
+    }
+    pub(crate) fn context(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &ContextPoint> + ExactSizeIterator {
+        self.state
+            .as_ref()
+            .map(|s| s.timeline.points.iter())
+            .or_else(|| self.agy.as_ref().map(|s| s.points.iter()))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn read(&mut self, driver: AgentKind, project: &Path, id: &str) -> Option<Usage> {
         self.read_with_roots(driver, project, id, &DriverRoots::from_env())
     }
@@ -196,7 +231,11 @@ impl UsageReader {
         }
         if driver == AgentKind::Agy {
             self.state = None;
-            let path = roots.agy.as_ref()?.join(format!("conversations/{id}.db"));
+            let Some(root) = &roots.agy else {
+                self.agy = None;
+                return None;
+            };
+            let path = root.join(format!("conversations/{id}.db"));
             return agy::live(&mut self.agy, path);
         }
         self.agy = None;
@@ -214,16 +253,25 @@ impl UsageReader {
                 offset: 0,
                 last_lookup: None,
                 acc: Accumulator::new(driver)?,
+                timeline: Timeline::default(),
+                models: Vec::new(),
             });
         }
 
         let state = self.state.as_mut()?;
         state.refresh_with_roots(roots);
-        state.acc.snapshot()
+        state.acc.snapshot(&state.models)
     }
 }
 
 impl SessionState {
+    fn rewind(&mut self) {
+        self.offset = 0;
+        self.acc.conversation = history::Conversation::default();
+        self.models.clear();
+        self.timeline = Timeline::default();
+    }
+
     fn refresh_with_roots(&mut self, roots: &DriverRoots) {
         let now = Instant::now();
         let due_lookup = self
@@ -244,8 +292,7 @@ impl SessionState {
                 && self.file.as_ref() != Some(&latest)
             {
                 self.file = Some(latest);
-                self.offset = 0;
-                self.acc.reset();
+                self.rewind();
             }
         }
 
@@ -255,9 +302,8 @@ impl SessionState {
 
         let Ok(file) = File::open(path) else {
             self.file = None;
-            self.offset = 0;
             self.last_lookup = None;
-            self.acc.reset();
+            self.rewind();
             return;
         };
 
@@ -266,8 +312,7 @@ impl SessionState {
                 return;
             }
             if meta.len() < self.offset {
-                self.offset = 0;
-                self.acc.reset();
+                self.rewind();
             }
         }
 
@@ -276,6 +321,7 @@ impl SessionState {
             return;
         }
 
+        let previous_offset = self.offset;
         let mut buf = Vec::with_capacity(4096);
         loop {
             buf.clear();
@@ -293,9 +339,12 @@ impl SessionState {
             if let Ok(line) = std::str::from_utf8(&buf) {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
-                    self.acc.ingest_line(trimmed);
+                    self.acc.ingest_line(trimmed, &mut self.timeline);
                 }
             }
+        }
+        if self.offset != previous_offset {
+            self.models = self.acc.conversation.models();
         }
     }
 }
@@ -551,43 +600,7 @@ fn sorted_subdirs_desc(dir: &Path, cap: usize) -> Option<Vec<PathBuf>> {
 }
 
 impl OmpAcc {
-    fn ingest(&mut self, line: &str) {
-        // Fast skip: ignore `model_usage`, tool results, blobs, and non-assistant lines before JSON parse.
-        if !line.contains("\"message\"") && !line.contains("\"model_change\"") {
-            return;
-        }
-        if let Ok(row) = serde_json::from_str::<Value>(line) {
-            self.ingest_row(&row);
-        }
-    }
-
-    fn ingest_row(&mut self, row: &Value) {
-        match row.get("type").and_then(Value::as_str) {
-            Some("model_change") => {
-                if let Some(m) = non_empty_model(row.get("model")) {
-                    self.fallback_model = Some(strip_provider_prefix(m).to_owned());
-                }
-            }
-            Some("message") => {
-                let Some(msg) = row.get("message") else {
-                    return;
-                };
-                if msg.get("role").and_then(Value::as_str) != Some("assistant") {
-                    return;
-                }
-                if let Some(m) = non_empty_model(msg.get("model")) {
-                    self.model = Some(m.to_owned());
-                }
-                let Some(usage) = msg.get("usage").filter(|u| u.is_object()) else {
-                    return;
-                };
-                self.add_usage(usage);
-            }
-            _ => {}
-        }
-    }
-
-    fn add_usage(&mut self, usage: &Value) {
+    fn add_usage(&mut self, usage: &Value) -> (u64, u64, u64, u64) {
         let input = u64_field(usage, "input");
         let output = u64_field(usage, "output");
         let cache_read = u64_field(usage, "cacheRead");
@@ -609,13 +622,14 @@ impl OmpAcc {
             self.cost_sum += total_cost;
             self.has_cost = true;
         }
+        (input, cache_read, cache_write, output)
     }
 
     fn snapshot(&self) -> Option<Usage> {
         if !self.has_record {
             return None;
         }
-        let model = self.model.clone().or_else(|| self.fallback_model.clone())?;
+        let model = self.model.clone()?;
         Some(Usage {
             model,
             input: self.input,
@@ -628,87 +642,76 @@ impl OmpAcc {
     }
 }
 
-impl ClaudeAcc {
-    fn ingest(&mut self, line: &str) {
-        if !line.contains("\"assistant\"") && !line.contains("\"cost-state\"") {
-            return;
-        }
-        if let Ok(row) = serde_json::from_str::<Value>(line) {
-            self.ingest_row(&row);
-        }
+impl ClaudeMsg {
+    fn counted(&self) -> bool {
+        self.done || (self.input | self.output | self.cache_read | self.cache_write) != 0
     }
+}
 
-    fn ingest_row(&mut self, row: &Value) {
-        match row.get("type").and_then(Value::as_str) {
-            Some("cost-state") => {
-                if let Some(cost) = row
-                    .get("totalCostUSD")
-                    .and_then(Value::as_f64)
-                    .filter(|c| c.is_finite() && *c >= 0.0)
-                {
-                    self.cost_state = Some(cost);
+impl ClaudeAcc {
+    fn ingest_row(&mut self, row: &Value, timeline: Option<&mut Timeline>) {
+        let msg = &row["message"];
+        let Some(usage) = msg.get("usage").filter(|u| u.is_object()) else {
+            return;
+        };
+
+        let input = u64_field(usage, "input_tokens");
+        let output = u64_field(usage, "output_tokens");
+        let cache_read = u64_field(usage, "cache_read_input_tokens");
+        let cache_write = u64_field(usage, "cache_creation_input_tokens");
+        let done = msg.get("stop_reason").is_some_and(|v| !v.is_null());
+        let msg_cost = row
+            .get("costUSD")
+            .or_else(|| msg.get("costUSD"))
+            .and_then(Value::as_f64)
+            .filter(|c| c.is_finite() && *c >= 0.0);
+
+        if let Some(msg_id) = msg
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let entry = self.messages.entry(msg_id.to_owned()).or_default();
+            // Replace partial streaming rows (`stop_reason: null` with 0 tokens) and
+            // deduplicate repeated content-block rows sharing the same `message.id`.
+            if done || !entry.done {
+                entry.input = entry.input.max(input);
+                entry.output = entry.output.max(output);
+                entry.cache_read = entry.cache_read.max(cache_read);
+                entry.cache_write = entry.cache_write.max(cache_write);
+                if done {
+                    entry.input = input;
+                    entry.output = output;
+                    entry.cache_read = cache_read;
+                    entry.cache_write = cache_write;
+                    entry.done = true;
                 }
             }
-            Some("assistant") => {
-                let Some(msg) = row.get("message") else {
-                    return;
-                };
-                if let Some(m) = non_empty_model(msg.get("model")) {
-                    self.model = Some(m.to_owned());
-                }
-                let Some(usage) = msg.get("usage").filter(|u| u.is_object()) else {
-                    return;
-                };
-
-                let input = u64_field(usage, "input_tokens");
-                let output = u64_field(usage, "output_tokens");
-                let cache_read = u64_field(usage, "cache_read_input_tokens");
-                let cache_write = u64_field(usage, "cache_creation_input_tokens");
-                let done = msg.get("stop_reason").is_some_and(|v| !v.is_null());
-                let msg_cost = row
-                    .get("costUSD")
-                    .or_else(|| msg.get("costUSD"))
-                    .and_then(Value::as_f64)
-                    .filter(|c| c.is_finite() && *c >= 0.0);
-
-                if let Some(msg_id) = msg
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let entry = self.messages.entry(msg_id.to_owned()).or_default();
-                    // Replace partial streaming rows (`stop_reason: null` with 0 tokens) and
-                    // deduplicate repeated content-block rows sharing the same `message.id`.
-                    if done || !entry.done {
-                        entry.input = entry.input.max(input);
-                        entry.output = entry.output.max(output);
-                        entry.cache_read = entry.cache_read.max(cache_read);
-                        entry.cache_write = entry.cache_write.max(cache_write);
-                        if done {
-                            entry.input = input;
-                            entry.output = output;
-                            entry.cache_read = cache_read;
-                            entry.cache_write = cache_write;
-                            entry.done = true;
-                        }
-                    }
-                    if let Some(c) = msg_cost {
-                        entry.cost = Some(c);
-                    }
-                } else if done || (input | output | cache_read | cache_write) > 0 {
-                    self.anon_input = self.anon_input.saturating_add(input);
-                    self.anon_output = self.anon_output.saturating_add(output);
-                    self.anon_cache_read = self.anon_cache_read.saturating_add(cache_read);
-                    self.anon_cache_write = self.anon_cache_write.saturating_add(cache_write);
-                    self.anon_requests = self.anon_requests.saturating_add(1);
-                    if let Some(c) = msg_cost {
-                        self.anon_cost += c;
-                        self.has_anon_cost = true;
-                    }
-                }
+            if let Some(c) = msg_cost {
+                entry.cost = Some(c);
             }
-            _ => {}
+            if let Some(timeline) = timeline
+                && entry.counted()
+            {
+                timeline.claude_request(entry, self.model.as_deref(), msg, usage);
+            }
+        } else if done || (input | output | cache_read | cache_write) > 0 {
+            self.anon_input = self.anon_input.saturating_add(input);
+            self.anon_output = self.anon_output.saturating_add(output);
+            self.anon_cache_read = self.anon_cache_read.saturating_add(cache_read);
+            self.anon_cache_write = self.anon_cache_write.saturating_add(cache_write);
+            self.anon_requests = self.anon_requests.saturating_add(1);
+            if let Some(timeline) = timeline {
+                let mut point = ContextPoint::new(input, cache_read, cache_write, output);
+                point.model = self.model.clone().unwrap_or_default();
+                point.limit = native_limit(msg, usage);
+                timeline.push(point);
+            }
+            if let Some(c) = msg_cost {
+                self.anon_cost += c;
+                self.has_anon_cost = true;
+            }
         }
     }
 
@@ -724,7 +727,7 @@ impl ClaudeAcc {
 
         for m in self.messages.values() {
             // Skip pure streaming placeholder frames (`stop_reason: null` and all token counts 0).
-            if !m.done && (m.input | m.output | m.cache_read | m.cache_write) == 0 {
+            if !m.counted() {
                 continue;
             }
             input = input.saturating_add(m.input);
@@ -742,9 +745,7 @@ impl ClaudeAcc {
             return None;
         }
 
-        let cost = self
-            .cost_state
-            .or_else(|| any_msg_cost.then_some(msg_cost_sum));
+        let cost = any_msg_cost.then_some(msg_cost_sum);
         Some(Usage {
             model,
             input,
@@ -758,15 +759,6 @@ impl ClaudeAcc {
 }
 
 impl CodexAcc {
-    fn ingest(&mut self, line: &str) {
-        if !line.contains("\"token_count\"") && !line.contains("\"turn_context\"") {
-            return;
-        }
-        if let Ok(row) = serde_json::from_str::<Value>(line) {
-            self.ingest_row(&row);
-        }
-    }
-
     fn ingest_row(&mut self, row: &Value) {
         match row.get("type").and_then(Value::as_str) {
             Some("turn_context") => {
@@ -800,14 +792,14 @@ impl CodexAcc {
                 if self.prev_snapshot.is_none() {
                     // Resumed rollouts carry forward cumulative `total_token_usage` from prior files;
                     // only mark request count as known if the first snapshot starts from step 1
-                    // (`total_token_usage` matches `last_token_usage`, or `last_token_usage` is absent).
+                    // (`total_token_usage` matches `last_token_usage`).
                     self.requests_complete =
                         match info.get("last_token_usage").filter(|u| u.is_object()) {
                             Some(last) => {
                                 u64_field(last, "input_tokens") == raw_input
                                     && u64_field(last, "output_tokens") == output
                             }
-                            None => true,
+                            None => false,
                         };
                 }
 
@@ -954,6 +946,13 @@ mod tests {
         assert_eq!(u1.cache_write, 300);
         assert_eq!(u1.requests, Some(1));
         assert!((u1.cost.unwrap() - 0.05).abs() < 1e-9);
+        assert_eq!(reader.context().len(), 1);
+        let first = reader.context().next().unwrap();
+        assert_eq!(
+            (first.seq, first.input, first.cached, first.written),
+            (1, 6500, 5000, 300)
+        );
+        assert_eq!(first.parts.user, 1);
 
         // Complete the trailing line and read incrementally.
         writeln!(f).unwrap();
@@ -969,6 +968,34 @@ mod tests {
         assert_eq!(u2.cache_write, 300);
         assert_eq!(u2.requests, Some(2));
         assert!((u2.cost.unwrap() - 0.20).abs() < 1e-9);
+        let second = reader.context().next_back().unwrap();
+        assert_eq!((second.seq, second.input, second.output), (2, 6600, 120));
+        assert_eq!(second.model, "gpt-6.3-astra");
+        let models = reader.models();
+        assert_eq!(models.len(), 2);
+        let gemini = models
+            .iter()
+            .find(|u| u.model == "gemini-4-carbon")
+            .unwrap();
+        assert_eq!(
+            (gemini.input, gemini.cache_read, gemini.cost),
+            (1200, 5000, Some(0.05))
+        );
+        let gpt = models.iter().find(|u| u.model == "gpt-6.3-astra").unwrap();
+        assert_eq!(
+            (gpt.output, gpt.cache_read, gpt.requests),
+            (120, 6200, Some(1))
+        );
+
+        fs::write(&file_path, concat!(
+            r#"{"type":"message","message":{"role":"assistant","model":"new","usage":{"input":7}}}"#,
+            "\n"
+        )).unwrap();
+        reader.read_with_roots(AgentKind::Omp, project, ID_A, &roots);
+        let reset = reader.context().next().unwrap();
+        assert_eq!((reset.seq, reset.input, reset.parts.user), (1, 7, 0));
+        assert_eq!(reader.models().len(), 1);
+        assert_eq!(reader.models()[0].model, "new");
     }
 
     #[test]
@@ -1028,6 +1055,11 @@ mod tests {
         assert_eq!(u.cache_write, 250);
         assert_eq!(u.requests, Some(2));
         assert_eq!(u.cost, Some(0.42));
+        assert_eq!(reader.models(), vec![u]);
+        assert_eq!(reader.context().len(), 2);
+        let first = reader.context().next().unwrap();
+        assert_eq!((first.seq, first.input, first.output), (1, 10750, 120));
+        assert_eq!(reader.context().next_back().unwrap().input, 10800);
     }
 
     #[test]
@@ -1073,6 +1105,12 @@ mod tests {
         assert_eq!(u1.output, 600);
         assert_eq!(u1.cost, None);
         assert_eq!(u1.requests, Some(2));
+        assert_eq!(reader.context().len(), 2);
+        let latest = reader.context().next_back().unwrap();
+        assert_eq!(
+            (latest.input, latest.cached, latest.output),
+            (16000, 14000, 350)
+        );
 
         // Resumed rollout `<orig_uuid>_<resume_uuid>.jsonl` starts with prior cumulative totals.
         let rollout2 = day_dir.join(format!("rollout-2026-12-29T11-00-00-{ID_A}_{ID_B}.jsonl"));
@@ -1097,12 +1135,30 @@ mod tests {
         assert_eq!(u2.output, 900);
         // Prior rollout request count is not stored in the resumed file -> None rather than partial count.
         assert_eq!(u2.requests, None);
+        let rows = reader.models();
+        let carried = rows.iter().find(|r| r.model.is_empty()).unwrap();
+        assert_eq!(
+            (carried.input, carried.cache_read, carried.output),
+            (5000, 25000, 600)
+        );
+        let current = rows.iter().find(|r| r.model == "gpt-6.3-astra").unwrap();
+        assert_eq!(
+            (current.input, current.cache_read, current.output),
+            (3000, 15000, 300)
+        );
+        assert_eq!(reader.context().len(), 1);
+        let resumed = reader.context().next().unwrap();
+        assert_eq!(
+            (resumed.seq, resumed.input, resumed.output),
+            (1, 18000, 300)
+        );
 
         // Changing session UUID resets reader state cleanly; unknown ID returns None.
         assert_eq!(
             reader.read_with_roots(AgentKind::Codex, project, ID_B, &roots),
             None
         );
+        assert_eq!(reader.context().len(), 0);
         // Invalid UUID or Shell driver returns None.
         assert_eq!(
             reader.read_with_roots(AgentKind::Omp, project, "../not-a-uuid", &roots),

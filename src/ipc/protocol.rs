@@ -279,6 +279,8 @@ pub enum HookTransition {
 #[derive(Debug, Clone)]
 pub struct HookLogEntry {
     pub resume_id: Option<String>,
+    pub context_limit: Option<u64>,
+    pub context_used: Option<u64>,
     pub timestamp: String,
     pub session_id: String,
     pub driver: AgentKind,

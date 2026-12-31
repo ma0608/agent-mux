@@ -4,12 +4,15 @@
 
 Agent Mux 是一个支持 Windows 和 macOS 的桌面终端，按项目管理 Claude Code、omp、Codex、Antigravity CLI 和普通 Shell。你可以在左边让智能体检查代码，右边运行测试，再从底部的钩子日志查看哪个会话在调用工具、等待审批或已经完成。
 
-## 下载 v0.2.3
+## 下载与版本
+
+**[最新发布版](https://github.com/ma0608/agent-mux/releases/latest)：v0.2.3** · **[主分支源码](#从源码运行)：v0.2.11**
+
+下面的安装包不含新版[上下文大屏和各模型用量](#驾驶舱)。要使用这些功能，请从 `main` 构建。本文介绍主分支的功能。
 
 - [Windows x64 安装包（EXE）](https://github.com/ma0608/agent-mux/releases/download/v0.2.3/Agent-Mux-0.2.3-windows-x64-setup.exe)
 - [macOS 12+ 通用安装包（DMG，Apple Silicon 和 Intel）](https://github.com/ma0608/agent-mux/releases/download/v0.2.3/Agent-Mux-0.2.3-macos-universal.dmg)
-
-[最新版本](https://github.com/ma0608/agent-mux/releases/latest) · [v0.2.3 SHA-256 校验值](https://github.com/ma0608/agent-mux/releases/download/v0.2.3/SHA256SUMS.txt)
+- [v0.2.3 SHA-256 校验值](https://github.com/ma0608/agent-mux/releases/download/v0.2.3/SHA256SUMS.txt)
 
 macOS 版尚未经过 Apple 公证。打开 DMG 后，将 Agent Mux 拖入“应用程序”文件夹。
 
@@ -19,7 +22,10 @@ macOS 版尚未经过 Apple 公证。打开 DMG 后，将 Agent Mux 拖入“应
 
 ## 从源码运行
 
-准备 Windows 10/11 x64、[Rust 稳定版](https://rustup.rs/)（MSVC 工具链）、Visual Studio C++ 生成工具、Windows SDK 和 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。
+安装 [Rust 稳定版](https://rustup.rs/)，并按系统准备构建环境：
+
+- **Windows 10/11 x64**：选择 MSVC 工具链，安装 Visual Studio C++ 生成工具、Windows SDK 和 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。
+- **macOS**：运行 `xcode-select --install` 安装 Xcode 命令行工具。
 
 ```powershell
 git clone https://github.com/ma0608/agent-mux.git
@@ -27,21 +33,50 @@ cd agent-mux
 cargo run --locked --release
 ```
 
-Agent Mux 不捆绑智能体或模型。请先单独安装需要的 CLI，完成登录，并确保能在 PowerShell 中运行 `claude`、`omp`、`codex` 或 `agy`。只使用 Shell 则不需要模型账号。
+## 第一次使用
+
+Agent Mux 不捆绑智能体或模型。请先单独安装需要的 CLI，完成登录，并确保能在系统终端中运行 `claude`、`omp`、`codex` 或 `agy`。只使用 Shell 则不需要模型账号。
+
+1. 点击 **选择文件夹** 添加项目。选择项目后，从左下角启动智能体，或将常用命令和参数保存为预设。
+2. 选择新建、继续最近的会话，或从智能体自己的历史列表中选择。双击标签可以改名，手动名称优先于自动命名。
+3. 在右上角选择单窗格、左右或上下分屏、主窗格加侧栏、四宫格。拖动分隔线调整大小，将任意窗格设为主窗格，按 `F11` 切换全屏。
+4. 打开 **钩子流**。上下拖动顶部的分隔线调整高度，松手保存，双击恢复默认。看到“已收到回调”表示该会话已经发来事件。Codex 若一直等待回调，请在 `/hooks` 中检查 Agent Mux 的命令和授权。
+
+### Antigravity CLI
 
 [Antigravity CLI](https://antigravity.google/docs/cli/reference) 支持新建、继续最近会话和按 ID 恢复。收到原生回调后会记录会话 ID；没有 ID 的旧记录默认继续项目最近的会话，输入 `/resume` 可切换。
 
 首次启动 `agy` 时，Agent Mux 在 `~/.gemini/config/hooks.json` 中追加 `agent-mux-cli`，保留其他配置，不在文件中保存令牌。每个窗格使用 `--no-server` 隔离回调。输入 `/hooks` 检查注册情况。工具、模型调用和结束事件来自[原生钩子](https://antigravity.google/docs/hooks)；`PTY Approval` 来自终端审批提示识别，不会自动批准。移除集成时只需删除 `agent-mux-cli` 项，之后从 Agent Mux 启动会再次注册。
 
-## 第一次使用
+## 驾驶舱
 
-1. 点击 **选择文件夹** 添加项目。选择项目后，从左下角启动智能体，或将常用命令和参数保存为预设。
-2. 选择新建、继续最近的会话，或从智能体自己的历史列表中选择。双击标签可以改名，手动名称优先于自动命名。
-3. 在右上角选择单窗格、左右或上下分屏、主窗格加侧栏、四宫格。可以将任意窗格设为主窗格，按 `F11` 切换全屏。
-4. 打开 **钩子流**。上下拖动顶部的分隔线调整高度，松手保存，双击恢复默认。看到“已收到回调”表示该会话已经发来事件。Codex 若一直等待回调，请在 `/hooks` 中检查 Agent Mux 的命令和授权。
-5. 打开 **驾驶舱**（`Ctrl+Shift+M`）。**全部模型** 汇总本机 omp、Claude Code、Codex 的 JSONL 历史和 Antigravity CLI 的 SQLite 会话用量，不必先启动会话。Antigravity 的本地格式未公开，无法识别时不估算用量或费用。点击「刷新用量」重新统计。**当前会话** 每 2 秒刷新进程资源和会话用量。CPU 按单核 100% 计算，内存为进程树的 RSS 之和，可能重复计算共享内存。
+按 `Ctrl+Shift+M` 打开驾驶舱。**窗口占用**表示当前上下文的大小，**累计用量**则把每次请求的消耗加起来。多次发送相同的上下文时，累计用量可能远高于窗口上限。
 
-模型数据来自本机对话记录，包含恢复前的用量；同一对话在总览只计一次。缓存命中率 = 缓存读取 ÷（未缓存输入 + 缓存读取 + 缓存写入）。费用只显示客户端记录的金额，不代表实际账单。工具完成、失败和回合数按本次启动收到的钩子统计，未提供的数据用 `—` 表示。
+| 视图 | 查看内容 | 更新方式 |
+| --- | --- | --- |
+| 全部模型 | 跨项目的历史用量、日期范围和已知费用，无需启动会话 | 打开时扫描，点击「刷新用量」检查变动 |
+| 当前会话 | 各会话的模型用量、CPU、内存和工具执行情况 | 每 2 秒采样 |
+| 上下文 | 窗口占用、剩余空间、最近 96 次请求的输入趋势和压缩记录 | 选择会话后实时更新，可展开大屏 |
+
+### 回看请求
+
+点击趋势图中的柱子，或按左右键切换请求。点击「最大增长」或压缩标记可跳到对应请求，点「跟随最新」恢复实时查看。每根柱子表示该次请求的输入，包含缓存。
+
+窗口占用优先使用智能体上报值，否则展示最近请求的输入量；上限未知时不推算剩余空间。内容分类按本地可见文本估算，不含隐藏推理。只有用量记录时，按缓存读写拆分。
+
+### 各模型用量
+
+「当前会话」和「上下文」下方的表格按总 Token 降序排列，统计**整段会话**，包括恢复前的请求，不受趋势图 96 次的限制。同一对话在总览只计一次。
+
+- **用量**：按模型列出请求数、未命中输入、缓存读写和输出。缓存命中率 = 缓存读取 ÷（未命中输入 + 缓存读取 + 缓存写入）。
+- **费用**：只显示客户端记录的金额，不代表实际账单。多模型会话只有总价时，不向各模型分摊。未提供的数据用 `—` 表示。
+- **资源与事件**：CPU 按单核 100% 计算，进程树的 RSS 之和可能重复计算共享内存。工具完成、失败和回合数只统计本次启动收到的钩子。
+
+### 历史用量缓存
+
+「全部模型」读取本机 omp、Claude Code、Codex 的 JSONL 历史和 Antigravity CLI 的 SQLite 会话。Antigravity 的本地格式未公开，无法识别时不估算用量或费用。
+
+首次汇总后，Agent Mux 在配置文件旁保存 `workspaces.toml.usage-v1.cache`，仅含文件路径、大小、修改时间、统计日期和模型用量，不含对话正文。重启后只重新解析新增或变动的会话，已删除的会话文件不再计入。若需重建，退出应用后删除缓存文件，再打开「全部模型」。
 
 ## 把会话放到指定窗格
 
@@ -65,7 +100,7 @@ Agent Mux 不捆绑智能体或模型。请先单独安装需要的 CLI，完成
 
 ## 数据与隐私
 
-工作区默认保存在 `%APPDATA%\agent-mux\workspaces.toml`，包含项目路径、布局、会话名和启动参数。可用 `AGENT_MUX_CONFIG` 指定其他配置文件。不要把密钥写入命令预设。原始对话由各 CLI 管理，移除侧栏历史记录不会删除它们的对话文件。
+工作区默认保存在 Windows 的 `%APPDATA%\agent-mux\workspaces.toml` 或 macOS 的 `~/.config/agent-mux/workspaces.toml`，包含项目路径、布局、会话名和启动参数。可用 `AGENT_MUX_CONFIG` 指定其他配置文件。不要把密钥写入命令预设。原始对话由各 CLI 管理，移除侧栏历史记录不会删除它们的对话文件。
 
 钩子通过本机回环地址回传事件，日志可能包含提示词片段、文件路径和工具参数。分享截图前请检查这些内容。
 

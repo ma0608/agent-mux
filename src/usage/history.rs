@@ -1,5 +1,6 @@
 use super::*;
 use crate::hub::WsBroadcaster;
+use std::io::{BufWriter, Write};
 use std::sync::mpsc::{self, SyncSender};
 
 #[derive(Serialize)]
@@ -13,7 +14,7 @@ struct History {
 
 type Totals = HashMap<String, Usage>;
 
-fn add(totals: &mut Totals, usage: Usage) {
+pub(super) fn add(totals: &mut Totals, usage: Usage) {
     let Some(row) = totals.get_mut(&usage.model) else {
         totals.insert(usage.model.clone(), usage);
         return;
@@ -87,7 +88,7 @@ fn discover(root: PathBuf, driver: AgentKind, groups: &mut Groups, skipped: &mut
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Serialize, serde::Deserialize)]
 struct Dates {
     range: Option<[i64; 2]>,
     undated: bool,
@@ -127,7 +128,8 @@ impl Dates {
 }
 
 #[derive(Default)]
-struct Conversation {
+pub(super) struct Conversation {
+    latest: String,
     omp: HashMap<String, OmpAcc>,
     fallback: String,
     claude: HashMap<String, ClaudeAcc>,
@@ -139,64 +141,111 @@ struct Conversation {
 
 impl Conversation {
     fn ingest(&mut self, driver: AgentKind, row: &Value) {
+        self.record(driver, row, None);
+    }
+
+    pub(super) fn ingest_live(&mut self, driver: AgentKind, row: &Value, timeline: &mut Timeline) {
+        let previous = self.codex.prev_snapshot;
+        if driver == AgentKind::Omp {
+            timeline.omp_content(row);
+        }
+        self.record(driver, row, Some(timeline));
+        match driver {
+            AgentKind::Omp if row["message"]["role"] == "assistant" => {
+                timeline.assistant(&row["message"])
+            }
+            AgentKind::Claude => timeline.claude_content(row),
+            AgentKind::Codex => timeline.codex(row, &self.codex, previous),
+            _ => {}
+        }
+    }
+
+    fn record(&mut self, driver: AgentKind, row: &Value, timeline: Option<&mut Timeline>) {
         let kind = row["type"].as_str().unwrap_or_default();
         match driver {
             AgentKind::Omp => {
                 if kind == "model_change" {
                     if let Some(m) = non_empty_model(row.get("model")) {
                         self.fallback = strip_provider_prefix(m).to_owned();
+                        self.latest.clone_from(&self.fallback);
                     }
                     return;
                 }
                 let msg = match kind {
                     "message" if row["message"]["role"] == "assistant" => &row["message"],
                     // Standalone helpers (titles, recaps, etc.) have no assistant message.
-                    "model_usage" if row["purpose"].is_string() => row,
+                    "model_usage" if timeline.is_none() && row["purpose"].is_string() => row,
                     _ => return,
                 };
                 let u = &msg["usage"];
-                if !["input", "output", "cacheRead", "cacheWrite"]
-                    .iter()
-                    .any(|k| u64_field(u, k) > 0)
-                    && u["cost"]["total"].as_f64().unwrap_or_default() == 0.0
+                if !u.is_object()
+                    || (timeline.is_none()
+                        && !["input", "output", "cacheRead", "cacheWrite"]
+                            .iter()
+                            .any(|k| u64_field(u, k) > 0)
+                        && u["cost"]["total"].as_f64().unwrap_or_default() == 0.0)
                 {
                     return;
                 }
-                let model = non_empty_model(msg.get("model")).unwrap_or(&self.fallback);
+                let model = non_empty_model(msg.get("model")).unwrap_or_else(|| {
+                    if timeline.is_some() {
+                        &self.latest
+                    } else {
+                        &self.fallback
+                    }
+                });
                 let acc = self.omp.entry(model.to_owned()).or_default();
                 acc.model.get_or_insert_with(|| model.to_owned());
-                acc.add_usage(u);
-                self.dates.record(row);
+                let (input, cached, written, output) = acc.add_usage(u);
+                if let Some(timeline) = timeline {
+                    if self.latest != model {
+                        self.latest = model.to_owned();
+                    }
+                    let mut point = ContextPoint::new(input, cached, written, output);
+                    point.model.clone_from(&self.latest);
+                    point.limit = native_limit(msg, u);
+                    timeline.push(point);
+                } else {
+                    self.dates.record(row);
+                }
             }
             AgentKind::Claude if kind == "assistant" => {
-                let Some(model) = non_empty_model(row["message"].get("model")) else {
+                if let Some(model) = non_empty_model(row["message"].get("model")) {
+                    self.latest = model.to_owned();
+                } else if timeline.is_none() {
                     return;
-                };
+                }
                 let usage = &row["message"]["usage"];
-                if [
-                    "input_tokens",
-                    "output_tokens",
-                    "cache_read_input_tokens",
-                    "cache_creation_input_tokens",
-                ]
-                .iter()
-                .any(|k| u64_field(usage, k) > 0)
+                if timeline.is_none()
+                    && [
+                        "input_tokens",
+                        "output_tokens",
+                        "cache_read_input_tokens",
+                        "cache_creation_input_tokens",
+                    ]
+                    .iter()
+                    .any(|k| u64_field(usage, k) > 0)
                 {
                     self.dates.record(row);
                 }
-                self.claude
-                    .entry(model.to_owned())
-                    .or_default()
-                    .ingest_row(row);
+                let acc = self.claude.entry(self.latest.clone()).or_default();
+                acc.model.get_or_insert_with(|| self.latest.clone());
+                acc.ingest_row(row, timeline);
             }
             AgentKind::Claude if kind == "cost-state" => {
-                if let Some(cost) = row["totalCostUSD"].as_f64() {
+                if let Some(cost) = row["totalCostUSD"]
+                    .as_f64()
+                    .filter(|c| c.is_finite() && *c >= 0.0)
+                {
                     self.cost = Some(cost);
                 }
             }
             AgentKind::Codex => {
                 let before = self.codex.total;
                 self.codex.ingest_row(row);
+                if kind != "event_msg" || row["payload"]["type"] != "token_count" {
+                    return;
+                }
                 let Some(now) = self.codex.total else { return };
                 let prev = before.unwrap_or(CodexTotals {
                     input: 0,
@@ -204,7 +253,7 @@ impl Conversation {
                     cache_read: 0,
                     cache_write: 0,
                 });
-                let delta = Usage {
+                let mut delta = Usage {
                     model: self.codex.model.clone().unwrap_or_default(),
                     input: now.input.saturating_sub(prev.input),
                     output: now.output.saturating_sub(prev.output),
@@ -218,33 +267,83 @@ impl Conversation {
                 {
                     self.codex.total = before;
                 } else {
-                    add(&mut self.totals, delta);
-                    self.dates.record(row);
+                    // A resumed rollout can include usage from unseen earlier models.
+                    // Only the last request is attributable to the current model.
+                    if before.is_none()
+                        && !self.codex.requests_complete
+                        && let Some(last) = row["payload"]["info"]["last_token_usage"].as_object()
+                    {
+                        let take = |key: &str, max: u64| {
+                            last.get(key).and_then(Value::as_u64).unwrap_or(0).min(max)
+                        };
+                        let read = take("cached_input_tokens", delta.cache_read);
+                        let write = take("cache_write_input_tokens", delta.cache_write);
+                        let input = take("input_tokens", u64::MAX)
+                            .saturating_sub(read)
+                            .saturating_sub(write)
+                            .min(delta.input);
+                        let output = take("output_tokens", delta.output);
+                        if input | output | read | write != 0 {
+                            add(
+                                &mut self.totals,
+                                Usage {
+                                    model: std::mem::take(&mut delta.model),
+                                    input,
+                                    output,
+                                    cache_read: read,
+                                    cache_write: write,
+                                    cost: None,
+                                    requests: Some(1),
+                                },
+                            );
+                            delta.input -= input;
+                            delta.output -= output;
+                            delta.cache_read -= read;
+                            delta.cache_write -= write;
+                        }
+                    }
+                    if delta.input | delta.output | delta.cache_read | delta.cache_write != 0 {
+                        add(&mut self.totals, delta);
+                    }
+                    if timeline.is_none() {
+                        self.dates.record(row);
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    fn finish(mut self) -> Vec<Usage> {
-        for acc in self.omp.into_values() {
-            if let Some(u) = acc.snapshot() {
-                add(&mut self.totals, u);
-            }
+    pub(super) fn models(&self) -> Vec<Usage> {
+        let mut rows: Vec<_> = self
+            .omp
+            .values()
+            .filter_map(OmpAcc::snapshot)
+            .chain(self.claude.values().filter_map(ClaudeAcc::snapshot))
+            .chain(self.totals.values().cloned())
+            .collect();
+        if let [only] = rows.as_mut_slice() {
+            only.cost = self.cost.or(only.cost);
         }
-        // A conversation-wide price cannot be assigned to one of several models.
-        if self.claude.len() == 1 {
-            self.claude.values_mut().next().unwrap().cost_state = self.cost;
+        rows
+    }
+
+    pub(super) fn snapshot(&self, driver: AgentKind, models: &[Usage]) -> Option<Usage> {
+        if driver == AgentKind::Codex {
+            return self.codex.snapshot();
         }
-        for acc in self.claude.into_values() {
-            if let Some(u) = acc.snapshot() {
-                add(&mut self.totals, u);
-            }
+        let mut rows = models.iter().cloned();
+        let mut total = rows.next()?;
+        for row in rows {
+            total.accumulate(row);
         }
-        self.totals.into_values().collect()
+        total.model.clone_from(&self.latest);
+        total.cost = self.cost.or(total.cost);
+        Some(total)
     }
 }
 
+#[derive(Serialize, serde::Deserialize)]
 struct Summary {
     dates: Dates,
     rows: Vec<Usage>,
@@ -286,14 +385,56 @@ fn parse(driver: AgentKind, files: &[Source]) -> std::io::Result<Summary> {
     }
     Ok(Summary {
         dates: conversation.dates,
-        rows: conversation.finish(),
+        rows: conversation.models(),
     })
 }
 
 // Retain only file fingerprints and numeric summaries, never conversation content.
+type CacheKey = (AgentKind, PathBuf);
+type CacheEntry = (Vec<Source>, Summary);
+
 #[derive(Default)]
-struct Index(HashMap<(AgentKind, PathBuf), (Vec<Source>, Summary)>);
+struct Index {
+    entries: HashMap<CacheKey, CacheEntry>,
+    path: Option<PathBuf>,
+    dirty: bool,
+    #[cfg(test)]
+    parses: usize,
+}
+
 impl Index {
+    fn open(path: PathBuf) -> Self {
+        let mut index = Self {
+            path: Some(path.clone()),
+            ..Self::default()
+        };
+        if let Ok(file) = File::open(path) {
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                if let Ok((key, entry)) = serde_json::from_str::<(CacheKey, CacheEntry)>(&line) {
+                    index.entries.insert(key, entry);
+                } else {
+                    index.dirty = true;
+                }
+            }
+        }
+        index
+    }
+
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        let dir = path.parent().unwrap_or(Path::new(""));
+        fs::create_dir_all(dir)?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        {
+            let mut out = BufWriter::new(temp.as_file_mut());
+            for entry in &self.entries {
+                serde_json::to_writer(&mut out, &entry)?;
+                out.write_all(b"\n")?;
+            }
+            out.flush()?;
+        }
+        temp.persist(path)?;
+        Ok(())
+    }
     fn scan(&mut self, roots: &DriverRoots) -> History {
         let mut groups = Groups::new();
         let mut skipped = 0;
@@ -308,21 +449,33 @@ impl Index {
                 discover(root.join(subdir), driver, &mut groups, &mut skipped);
             }
         }
-        self.0.retain(|key, _| groups.contains_key(key));
+        let previous_len = self.entries.len();
+        self.entries.retain(|key, _| groups.contains_key(key));
+        self.dirty |= self.entries.len() != previous_len;
         let mut totals = Totals::new();
         let mut dates = Dates::default();
         for (key, mut files) in groups {
             files.sort_by(|a, b| a.path.file_name().cmp(&b.path.file_name()));
-            let summary = if let Some((prev, rows)) = self.0.get(&key)
+            let summary = if let Some((prev, rows)) = self.entries.get(&key)
                 && prev == &files
             {
                 rows
             } else {
+                #[cfg(test)]
+                {
+                    self.parses += 1;
+                }
                 let Ok(rows) = parse(key.0, &files) else {
                     skipped += 1;
                     continue;
                 };
-                &self.0.entry(key).insert_entry((files, rows)).into_mut().1
+                self.dirty = true;
+                &self
+                    .entries
+                    .entry(key)
+                    .insert_entry((files, rows))
+                    .into_mut()
+                    .1
             };
             if let Some([first, last]) = summary.dates.range {
                 dates.include(first);
@@ -332,6 +485,13 @@ impl Index {
             for row in &summary.rows {
                 add(&mut totals, row.clone());
             }
+        }
+        // A locked or read-only cache must never block a live report.
+        if self.dirty
+            && let Some(path) = &self.path
+            && self.save(path).is_ok()
+        {
+            self.dirty = false;
         }
         let mut models: Vec<_> = totals.into_values().collect();
         models
@@ -349,6 +509,54 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_history_reuses_only_unchanged_conversations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sessions");
+        fs::create_dir(&dir).unwrap();
+        let roots = DriverRoots {
+            omp: Some(tmp.path().to_owned()),
+            omp_temp: tmp.path().to_owned(),
+            claude: None,
+            codex: None,
+            agy: None,
+        };
+        let cache = tmp.path().join("history.cache");
+        let record = r#"{"type":"message","message":{"role":"assistant","model":"test","content":"private response","usage":{"input":7,"cacheRead":3}}}"#;
+        let a = dir.join("a.jsonl");
+        let b = dir.join("b.jsonl");
+        fs::write(&a, record).unwrap();
+        fs::write(&b, record).unwrap();
+        let first = Index::open(cache.clone()).scan(&roots);
+        assert_eq!(first.models[0].input, 14);
+        assert!(
+            !fs::read_to_string(&cache)
+                .unwrap()
+                .contains("private response")
+        );
+
+        let mut warm = Index::open(cache.clone());
+        assert_eq!(warm.scan(&roots).models, first.models);
+        assert_eq!(warm.parses, 0);
+        fs::write(&a, format!("{record}\n{record}")).unwrap();
+        assert_eq!(warm.scan(&roots).models[0].cache_read, 9);
+        assert_eq!(warm.parses, 1);
+        fs::remove_file(&b).unwrap();
+        let mut reopened = Index::open(cache.clone());
+        assert_eq!(reopened.scan(&roots).models[0].requests, Some(2));
+        assert_eq!(reopened.parses, 0);
+        assert_eq!(Index::open(cache.clone()).entries.len(), 1);
+
+        fs::write(&cache, "truncated").unwrap();
+        let mut repaired = Index::open(cache.clone());
+        assert_eq!(repaired.scan(&roots).models[0].input, 14);
+        assert_eq!(repaired.parses, 1);
+        assert_eq!(Index::open(cache).entries.len(), 1);
+        let blocked = tmp.path().join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        assert_eq!(Index::open(blocked).scan(&roots).models[0].input, 14);
+    }
 
     #[test]
     fn across_projects_and_model_switches() {
@@ -411,13 +619,40 @@ mod tests {
         .unwrap();
         let mut reader = UsageReader::default();
         let mut index = Index::default();
-        let mut live = |id: &str| reader.read_with_roots(AgentKind::Agy, tmp.path(), id, &roots);
+        let mut live = |conversation: &str| {
+            let usage = reader.read_with_roots(AgentKind::Agy, tmp.path(), conversation, &roots);
+            if usage.is_none() {
+                assert_eq!(reader.context().len(), 0);
+            } else if conversation == id {
+                assert_eq!(reader.context().len(), 2);
+                let rows = reader.models();
+                assert_eq!(rows.len(), 2);
+                assert_eq!(
+                    rows.iter()
+                        .find(|u| u.model == "gemini")
+                        .unwrap()
+                        .cache_read,
+                    80
+                );
+                assert_eq!(rows.iter().find(|u| u.model == "claude").unwrap().input, 10);
+                let first = reader.context().next().unwrap();
+                assert_eq!((first.seq, first.input, first.output), (1, 185, 7));
+                assert_eq!(first.parts, ContextParts::default());
+                let last = reader.context().next_back().unwrap();
+                assert_eq!(
+                    (last.seq, last.input, last.model.as_str()),
+                    (2, 10, "claude")
+                );
+            }
+            usage
+        };
         assert_eq!(live(id), None);
         assert!(index.scan(&roots).models.is_empty());
 
         // Independent wire fixture: bot-a has 100 uncached + 80 cached input,
         // 5 cache writes, and 7 output (3 + 4). Its message ID beats step 2.
-        let first = b"\x0a\x35\x22\x13\x10\x64\x18\x07\x20\x05\x28\x50\x3a\x05bot-a\x48\x03\x50\x04\
+        let first =
+            b"\x0a\x35\x22\x13\x10\x64\x18\x07\x20\x05\x28\x50\x3a\x05bot-a\x48\x03\x50\x04\
                       \x9a\x01\x06gemini\xa2\x01\x14\x0a\x0flast_step_index\x12\x012";
         let second = b"\x0a\x26\x22\x04\x10\x0a\x18\x01\x9a\x01\x06claude\
                        \xa2\x01\x14\x0a\x0flast_step_index\x12\x012";
@@ -465,7 +700,10 @@ mod tests {
             .execute_batch("CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)")
             .unwrap();
         other_db
-            .execute("INSERT INTO gen_metadata(data) VALUES (?)", [second.as_slice()])
+            .execute(
+                "INSERT INTO gen_metadata(data) VALUES (?)",
+                [second.as_slice()],
+            )
             .unwrap();
         drop(other_db);
         assert_eq!(live(other).unwrap().input, 10);
@@ -495,8 +733,14 @@ pub(crate) fn worker(bus: WsBroadcaster) -> std::io::Result<SyncSender<()>> {
     std::thread::Builder::new()
         .name("model-history".into())
         .spawn(move || {
-            let mut index = Index::default();
+            let mut index = None;
             while rx.recv().is_ok() {
+                let index = index.get_or_insert_with(|| {
+                    // Bump the suffix when the accounting rules or schema change.
+                    let mut path = crate::config::WorkspaceConfig::config_file_path();
+                    path.as_mut_os_string().push(".usage-v1.cache");
+                    Index::open(path)
+                });
                 let report = index.scan(&DriverRoots::from_env());
                 if let Ok(json) = serde_json::to_string(&report) {
                     bus.broadcast_text(json);

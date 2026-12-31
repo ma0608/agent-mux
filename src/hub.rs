@@ -174,7 +174,7 @@ pub struct UiHookLog {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientCommand {
-    RequestMetrics,
+    RequestMetrics { context_session: Option<u32> },
     RequestModelHistory,
     ActivateHistory { id: u32, target_slot: Option<usize>, cols: u16, rows: u16 },
     ForgetHistory { id: u32 },
@@ -653,9 +653,10 @@ impl MuxHub {
                 let _ = self.model_history.try_send(());
                 return;
             }
-            ClientCommand::RequestMetrics => {
+            ClientCommand::RequestMetrics { context_session } => {
                 if let Ok(guard) = self.inner.lock() {
-                    let targets = guard.sessions.iter().map(crate::metrics::Target::from).collect();
+                    let targets = guard.sessions.iter()
+                        .map(|s| crate::metrics::Target::new(s, context_session)).collect();
                     let _ = self.metrics.try_send(targets);
                 }
                 return;
@@ -1325,7 +1326,20 @@ impl MuxHub {
                         && sess.resume_id.as_ref() != Some(id)
                     {
                         sess.resume_id = Some(id.clone());
+                        sess.context_used = None;
+                        sess.context_limit = None;
                         title_changed = true;
+                    }
+                    if entry.driver == sess.kind {
+                        if entry.context_limit.is_some() || sess.kind == AgentKind::Omp {
+                            sess.context_limit = entry.context_limit;
+                        }
+                        // A resume snapshot is stale once the next turn starts.
+                        if entry.context_used.is_some() || sess.kind == AgentKind::Omp
+                            || matches!(entry.event_name.as_str(), "UserPromptSubmit" | "Stop")
+                        {
+                            sess.context_used = entry.context_used;
+                        }
                     }
                     sess.apply_hook(&entry.transition, is_focused);
                     if sess.conversation_title() != before.as_deref() {
@@ -1385,6 +1399,8 @@ impl MuxHub {
                                         session_id: sess.id.clone(),
                                         resume_id: None,
                                         driver: sess.kind,
+                                        context_limit: None,
+                                        context_used: None,
                                         event_name: "PTY Approval".into(),
                                         summary: prompt.clone(),
                                         transition: HookTransition::ApprovalNeeded { prompt: prompt.clone() },

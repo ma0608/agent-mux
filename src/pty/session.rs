@@ -34,6 +34,8 @@ pub struct PtySession {
     pub auto_title: Option<String>,
     pub agent_title: Option<String>,
     pub resume_id: Option<String>,
+    pub context_limit: Option<u64>,
+    pub context_used: Option<u64>,
     pub(crate) name_key: String,
     pub custom_title: Option<String>,
 
@@ -164,6 +166,8 @@ impl PtySession {
             auto_title: None,
             agent_title: None,
             resume_id: None,
+            context_limit: None,
+            context_used: None,
             name_key: ctx.name_key.clone(),
             custom_title: None,
             prompt: PromptDraft::default(),

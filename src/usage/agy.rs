@@ -1,7 +1,7 @@
 use super::*;
 use prost::Message;
 use rusqlite::{Connection, OpenFlags};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 // Observed agy 1.2.7 wire format. Only gen_metadata accounts for requests;
 // steps repeat the usage and are consulted solely to date history entries.
@@ -175,10 +175,18 @@ pub(super) fn calls(
 pub(super) struct Snapshot {
     source: Source,
     usage: Option<Usage>,
+    pub(super) points: VecDeque<ContextPoint>,
+    pub(super) models: HashMap<String, Usage>,
 }
 
 pub(super) fn live(cache: &mut Option<Box<Snapshot>>, path: PathBuf) -> Option<Usage> {
-    let meta = fs::metadata(&path).ok()?;
+    if cache.as_ref().is_some_and(|s| s.source.path != path) {
+        *cache = None;
+    }
+    let Ok(meta) = fs::metadata(&path) else {
+        *cache = None;
+        return None;
+    };
     let source = Source::new(path, meta, AgentKind::Agy).ok()?;
     if let Some(prev) = cache
         && prev.source == source
@@ -186,9 +194,19 @@ pub(super) fn live(cache: &mut Option<Box<Snapshot>>, path: PathBuf) -> Option<U
         return prev.usage.clone();
     }
     let mut usage: Option<Usage> = None;
-    if calls(&source, false, |row, _| match &mut usage {
-        Some(total) => total.accumulate(row),
-        None => usage = Some(row),
+    let mut models = HashMap::new();
+    let mut points = VecDeque::new();
+    if calls(&source, false, |row, _| {
+        if points.len() < MAX_POINTS {
+            let mut point = ContextPoint::new(row.input, row.cache_read, row.cache_write, row.output);
+            point.model = row.model.clone();
+            points.push_front(point);
+        }
+        history::add(&mut models, row.clone());
+        match &mut usage {
+            Some(total) => total.accumulate(row),
+            None => usage = Some(row),
+        }
     })
     .is_err()
     {
@@ -199,9 +217,16 @@ pub(super) fn live(cache: &mut Option<Box<Snapshot>>, path: PathBuf) -> Option<U
             .usage
             .clone();
     }
+    if let Some(count) = usage.as_ref().and_then(|u| u.requests) {
+        for (index, point) in points.iter_mut().rev().enumerate() {
+            point.seq = count - index as u64;
+        }
+    }
     *cache = Some(Box::new(Snapshot {
         source,
         usage: usage.clone(),
+        points,
+        models,
     }));
     usage
 }
